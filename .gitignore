@@ -1,0 +1,8 @@
+/result
+/result-*
+/daemon/target
+/pwa/build
+/pwa/dist
+/pwa/node_modules
+.direnv
+.env

@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@v16
+      - name: Rust format
+        run: nix develop .#daemon -c sh -c 'cd daemon && cargo fmt --all --check'
+      - name: Rust lint
+        run: nix develop .#daemon -c cargo clippy --manifest-path daemon/Cargo.toml --all-targets -- -D warnings
+      - name: Rust tests
+        run: nix develop .#daemon -c cargo test --manifest-path daemon/Cargo.toml
+      - name: PWA lint
+        run: nix develop .#pwa -c npm --prefix pwa run lint
+      - name: PWA build
+        run: nix develop .#pwa -c npm --prefix pwa run build
+      - name: Flake check
+        run: nix flake check

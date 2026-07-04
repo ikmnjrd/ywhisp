@@ -1,0 +1,144 @@
+:root {
+  color-scheme: dark;
+  font-family:
+    Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+    sans-serif;
+  background: #101820;
+  color: #f6f7f8;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100svh;
+  overflow: hidden;
+}
+
+button {
+  min-height: 56px;
+  border: 1px solid #62727b;
+  border-radius: 8px;
+  background: #f2c14e;
+  color: #101820;
+  font: inherit;
+  font-weight: 700;
+}
+
+.app-shell {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto minmax(88px, auto);
+  gap: 12px;
+  min-height: 100svh;
+  padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom));
+}
+
+.status-bar {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 0.95rem;
+}
+
+.connection-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(96px, 0.45fr);
+  gap: 10px;
+  align-items: end;
+}
+
+.connection-panel label {
+  display: grid;
+  gap: 6px;
+  color: #c8d2d7;
+  font-size: 0.8rem;
+}
+
+.connection-panel input {
+  width: 100%;
+  min-height: 44px;
+  border: 1px solid #62727b;
+  border-radius: 8px;
+  background: #18242c;
+  color: #f6f7f8;
+  font: inherit;
+  padding: 0 10px;
+}
+
+.connection-actions {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.touchpad {
+  display: grid;
+  place-items: center;
+  min-height: 260px;
+  border: 1px solid #62727b;
+  border-radius: 8px;
+  background: #18242c;
+  touch-action: none;
+  user-select: none;
+}
+
+.touchpad[data-active="true"] {
+  background: #20313b;
+}
+
+.controls {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.segments {
+  min-height: 88px;
+  border-top: 1px solid #62727b;
+  padding-top: 12px;
+}
+
+.empty-segments {
+  margin: 0;
+  color: #a7b4ba;
+}
+
+.segment {
+  display: block;
+  width: 100%;
+  min-height: 44px;
+  margin: 0 0 8px;
+  border-color: #62727b;
+  background: #18242c;
+  color: #f6f7f8;
+  text-align: left;
+  font-weight: 500;
+}
+
+.segment[data-state="inserted"] {
+  border-color: #f2c14e;
+}
+
+.segment:disabled {
+  border-color: #3d4a50;
+  background: #151e25;
+  color: #7d8b92;
+}
+
+@media (min-width: 680px) {
+  .connection-panel {
+    grid-template-columns: minmax(0, 1fr) 160px auto;
+  }
+
+  .connection-actions {
+    grid-column: auto;
+    grid-template-columns: repeat(2, 96px);
+  }
+
+  .controls {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+}

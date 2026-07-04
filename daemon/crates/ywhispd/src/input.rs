@@ -1,0 +1,233 @@
+use crate::cli::PointerButton;
+use evdev::{
+    uinput::VirtualDevice, AttributeSet, EventType, InputEvent, KeyCode, RelativeAxisCode,
+};
+use std::io;
+use tracing::{info, warn};
+
+pub struct PointerController {
+    backend: PointerBackend,
+    keyboard: KeyboardBackend,
+}
+
+enum PointerBackend {
+    Uinput(VirtualDevice),
+    DryRun,
+}
+
+enum KeyboardBackend {
+    Uinput(VirtualDevice),
+    DryRun,
+}
+
+impl PointerController {
+    #[must_use]
+    pub fn new() -> Self {
+        match build_virtual_mouse() {
+            Ok(device) => {
+                info!("created ywhisp virtual mouse via /dev/uinput");
+                Self {
+                    backend: PointerBackend::Uinput(device),
+                    keyboard: build_virtual_keyboard().map_or_else(
+                        |error| {
+                            warn!(%error, "keyboard uinput unavailable; key events will be logged only");
+                            KeyboardBackend::DryRun
+                        },
+                        KeyboardBackend::Uinput,
+                    ),
+                }
+            }
+            Err(error) => {
+                warn!(%error, "uinput unavailable; pointer events will be logged only");
+                Self {
+                    backend: PointerBackend::DryRun,
+                    keyboard: KeyboardBackend::DryRun,
+                }
+            }
+        }
+    }
+
+    pub fn paste_shortcut(&mut self) -> io::Result<()> {
+        let events = [
+            key_event(KeyCode::KEY_LEFTCTRL, true),
+            key_event(KeyCode::KEY_V, true),
+            key_event(KeyCode::KEY_V, false),
+            key_event(KeyCode::KEY_LEFTCTRL, false),
+        ];
+        self.emit_key("paste", &events)
+    }
+
+    pub fn backspace(&mut self, count: usize) -> io::Result<()> {
+        for _ in 0..count {
+            let events = [
+                key_event(KeyCode::KEY_BACKSPACE, true),
+                key_event(KeyCode::KEY_BACKSPACE, false),
+            ];
+            self.emit_key("backspace", &events)?;
+        }
+        Ok(())
+    }
+
+    pub fn shortcut(&mut self, keys: &[String]) -> io::Result<()> {
+        let key_codes = keys
+            .iter()
+            .map(|key| shortcut_key_code(key))
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut events = key_codes
+            .iter()
+            .map(|code| key_event(*code, true))
+            .collect::<Vec<_>>();
+        events.extend(key_codes.iter().rev().map(|code| key_event(*code, false)));
+        self.emit_key("shortcut", &events)
+    }
+
+    pub fn move_relative(&mut self, dx: i32, dy: i32) -> io::Result<()> {
+        let events = [
+            InputEvent::new_now(EventType::RELATIVE.0, RelativeAxisCode::REL_X.0, dx),
+            InputEvent::new_now(EventType::RELATIVE.0, RelativeAxisCode::REL_Y.0, dy),
+        ];
+        self.emit("move", &events)
+    }
+
+    pub fn scroll(&mut self, dx: i32, dy: i32) -> io::Result<()> {
+        let events = [
+            InputEvent::new_now(EventType::RELATIVE.0, RelativeAxisCode::REL_HWHEEL.0, dx),
+            InputEvent::new_now(EventType::RELATIVE.0, RelativeAxisCode::REL_WHEEL.0, dy),
+        ];
+        self.emit("scroll", &events)
+    }
+
+    pub fn click(&mut self, button: PointerButton) -> io::Result<()> {
+        let code = key_code(button);
+        let events = [
+            InputEvent::new_now(EventType::KEY.0, code.0, 1),
+            InputEvent::new_now(EventType::KEY.0, code.0, 0),
+        ];
+        self.emit("click", &events)
+    }
+
+    pub fn button(&mut self, button: PointerButton, pressed: bool) -> io::Result<()> {
+        let code = key_code(button);
+        let value = i32::from(pressed);
+        let events = [InputEvent::new_now(EventType::KEY.0, code.0, value)];
+        self.emit("button", &events)
+    }
+
+    fn emit(&mut self, label: &'static str, events: &[InputEvent]) -> io::Result<()> {
+        match &mut self.backend {
+            PointerBackend::Uinput(device) => device.emit(events),
+            PointerBackend::DryRun => {
+                info!(event = label, count = events.len(), "dry-run pointer event");
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_key(&mut self, label: &'static str, events: &[InputEvent]) -> io::Result<()> {
+        match &mut self.keyboard {
+            KeyboardBackend::Uinput(device) => device.emit(events),
+            KeyboardBackend::DryRun => {
+                info!(event = label, count = events.len(), "dry-run key event");
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Default for PointerController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn validate_shortcut_keys(keys: &[String]) -> io::Result<()> {
+    for key in keys {
+        shortcut_key_code(key)?;
+    }
+    Ok(())
+}
+
+fn build_virtual_mouse() -> io::Result<VirtualDevice> {
+    let keys = AttributeSet::from_iter([KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT]);
+    let rel = AttributeSet::from_iter([
+        RelativeAxisCode::REL_X,
+        RelativeAxisCode::REL_Y,
+        RelativeAxisCode::REL_WHEEL,
+        RelativeAxisCode::REL_HWHEEL,
+    ]);
+
+    VirtualDevice::builder()?
+        .name("ywhispd pointer")
+        .with_keys(&keys)?
+        .with_relative_axes(&rel)?
+        .build()
+}
+
+fn build_virtual_keyboard() -> io::Result<VirtualDevice> {
+    let keys = AttributeSet::from_iter([
+        KeyCode::KEY_LEFTCTRL,
+        KeyCode::KEY_LEFTALT,
+        KeyCode::KEY_LEFTSHIFT,
+        KeyCode::KEY_LEFTMETA,
+        KeyCode::KEY_V,
+        KeyCode::KEY_W,
+        KeyCode::KEY_C,
+        KeyCode::KEY_N,
+        KeyCode::KEY_P,
+        KeyCode::KEY_Q,
+        KeyCode::KEY_R,
+        KeyCode::KEY_S,
+        KeyCode::KEY_T,
+        KeyCode::KEY_L,
+        KeyCode::KEY_ENTER,
+        KeyCode::KEY_ESC,
+        KeyCode::KEY_TAB,
+        KeyCode::KEY_BACKSPACE,
+    ]);
+
+    VirtualDevice::builder()?
+        .name("ywhispd keyboard")
+        .with_keys(&keys)?
+        .build()
+}
+
+fn key_event(code: KeyCode, pressed: bool) -> InputEvent {
+    InputEvent::new_now(EventType::KEY.0, code.0, i32::from(pressed))
+}
+
+const fn key_code(button: PointerButton) -> KeyCode {
+    match button {
+        PointerButton::Left => KeyCode::BTN_LEFT,
+        PointerButton::Right => KeyCode::BTN_RIGHT,
+    }
+}
+
+fn shortcut_key_code(key: &str) -> io::Result<KeyCode> {
+    let code = match key.to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => KeyCode::KEY_LEFTCTRL,
+        "alt" => KeyCode::KEY_LEFTALT,
+        "shift" => KeyCode::KEY_LEFTSHIFT,
+        "super" | "meta" | "win" => KeyCode::KEY_LEFTMETA,
+        "v" => KeyCode::KEY_V,
+        "w" => KeyCode::KEY_W,
+        "c" => KeyCode::KEY_C,
+        "n" => KeyCode::KEY_N,
+        "p" => KeyCode::KEY_P,
+        "q" => KeyCode::KEY_Q,
+        "r" => KeyCode::KEY_R,
+        "s" => KeyCode::KEY_S,
+        "t" => KeyCode::KEY_T,
+        "l" => KeyCode::KEY_L,
+        "enter" | "return" => KeyCode::KEY_ENTER,
+        "esc" | "escape" => KeyCode::KEY_ESC,
+        "tab" => KeyCode::KEY_TAB,
+        "backspace" => KeyCode::KEY_BACKSPACE,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unsupported shortcut key: {key}"),
+            ));
+        }
+    };
+    Ok(code)
+}

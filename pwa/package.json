@@ -1,0 +1,11 @@
+{
+  "name": "ywhisp-pwa",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.worker.json && node scripts/build.mjs",
+    "lint": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.worker.json --noEmit",
+    "dev": "node scripts/dev.mjs"
+  }
+}
