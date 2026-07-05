@@ -1153,6 +1153,7 @@ mod tests {
             transcriber: Arc::new(Transcriber::new(crate::cli::SpeechConfig {
                 whisper_command: "whisper-cli".into(),
                 whisper_model: None,
+                whisper_language: "ja".to_string(),
                 mock_transcript: Some("test".to_string()),
             })),
             text_injector: Arc::new(TextInjector::new(crate::cli::TextConfig {
@@ -1191,6 +1192,7 @@ mod tests {
             transcriber: Arc::new(Transcriber::new(crate::cli::SpeechConfig {
                 whisper_command: "whisper-cli".into(),
                 whisper_model: None,
+                whisper_language: "ja".to_string(),
                 mock_transcript: Some("test".to_string()),
             })),
             text_injector: Arc::new(TextInjector::new(crate::cli::TextConfig {

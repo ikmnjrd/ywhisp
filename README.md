@@ -1,221 +1,156 @@
 # ywhisp
 
-ywhisp は、Android スマホの PWA から NixOS / GNOME Wayland デスクトップを操作する入力システムである。
-デーモンは PWA を配信し、HTTPS/WebSocket 経由でタッチ入力とマイク入力を受け取り、PC 側で音声認識を行い、Wayland 前提の安全な方法で入力を注入する。
+ywhisp は、Android スマホを GNOME Wayland デスクトップ用の入力端末として使うためのアプリである。
+スマホ側は PWA として動き、PC 側の `ywhispd` がタッチ入力、音声入力、音声コマンドを受け取る。
 
-M4 では PWA の PTT 中に録音した音声を daemon が認識し、ドラフトモードでは確定操作で、即時モードでは PTT release 時にフォーカス中のデスクトップ入力欄へテキストを挿入する。
-daemon は `wl-copy` でクリップボードへ一時配置し、uinput keyboard から貼り付けショートカットを送る。
-M5 では command mode を追加し、認識したフレーズを `config.toml` のコマンド辞書へ照合して、アプリ起動、ショートカット注入、または GNOME Shell D-Bus 呼び出しを実行する。
-M6 では NixOS module、Wake Lock、再接続、ログ設定を常用向けに整える。
+できることは次の三つである。
 
-## リポジトリ構成
+- スマホ画面をタッチパッドとして使う。
+- スマホのマイクで話した内容を、PC でフォーカス中の入力欄へ挿入する。
+- 音声フレーズから、アプリ起動、ショートカット、GNOME Shell 操作を実行する。
 
-- `docs/protocol.md`: クライアント/デーモン間プロトコルの単一の真実。
-- `daemon/`: デーモンと共有 protocol crate の Rust workspace。
-- `pwa/`: TypeScript PWA shell。
-- `gnome-extension/`: 将来の GNOME Shell extension。
-- `nix/`: NixOS module と package 統合。
+## 対象環境
 
-## M0 検証
+通常利用の対象は NixOS と GNOME Wayland である。
+このリポジトリは Nix flake と NixOS module を提供している。
 
-daemon 側を確認する。
+スマホ側は Android Chrome を想定している。
+マイクを使うため、スマホから接続する URL は HTTPS にする必要がある。
 
-```sh
-nix develop .#daemon -c sh -c 'cd daemon && cargo fmt --all --check'
-nix develop .#daemon -c cargo clippy --manifest-path daemon/Cargo.toml --all-targets -- -D warnings
-nix develop .#daemon -c cargo test --manifest-path daemon/Cargo.toml
-```
+PC 側では `/dev/uinput` を使う。
+NixOS module は udev rule と `input` group の設定を追加する。
 
-PWA 側を確認する。
+## まず動かしてみる
 
-```sh
-nix develop .#pwa -c npm --prefix pwa run lint
-nix develop .#pwa -c npm --prefix pwa run build
-```
+実機スマホを使う前に、PC のブラウザで接続と画面の流れを確認できる。
+この手順では音声認識を使わず、固定の認識結果を返す。
 
-PWA asset を同梱した daemon package を build する。
+1. PWA をビルドする。
 
-```sh
-nix build .#ywhispd
-```
+   ```sh
+   nix develop .#pwa -c npm --prefix pwa run build
+   ```
 
-flake output と NixOS module をまとめて確認する。
+   成功すると `pwa/dist` が作られる。
 
-```sh
-nix flake check
-```
+2. 開発用 HTTP で daemon を起動する。
 
-期待結果:
+   ```sh
+   nix develop .#daemon -c cargo run --manifest-path daemon/Cargo.toml -- \
+     --dev-http \
+     --listen-address 127.0.0.1 \
+     --listen-port 9443 \
+     --static-dir pwa/dist \
+     --pairing-code 123456 \
+     --mock-transcript テスト認識 \
+     --dry-run-text \
+     --dry-run-commands
+   ```
 
-- すべてのコマンドが成功する。
-- `result/bin/ywhispd --dev-http --static-dir pwa/dist` でローカル HTTP サーバーが起動する。
+   `--dry-run-text` と `--dry-run-commands` を付けているため、PC の入力欄やアプリは変更されない。
 
-## M1 ローカル起動
+3. PC のブラウザで `http://127.0.0.1:9443` を開く。
 
-開発中に TLS なしで PC 上だけ確認する場合は、PWA build 後に次を実行する。
+   ペアリングコードに `123456` を入力すると接続できる。
 
-```sh
-nix develop .#daemon -c cargo run --manifest-path daemon/Cargo.toml -- \
-  --dev-http \
-  --listen-address 127.0.0.1 \
-  --listen-port 9443 \
-  --static-dir pwa/dist \
-  --pairing-code 123456 \
-  --mock-transcript テスト認識
-```
+4. PTT を押して離す。
 
-期待結果:
+   `テスト認識` がセグメントとして表示される。
+   ドラフトモードで「確定」を押すと、daemon のログに挿入予定のテキストが出る。
 
-- `http://127.0.0.1:9443` で PWA が開く。
-- daemon log に 6 桁の pairing code が表示される。
-- PWA の WebSocket URL は `ws://127.0.0.1:9443/ws` になる。
-- pairing code を入力して接続すると状態が「接続済み」になる。
-- PTT を押して離すと、`--mock-transcript` の文字列がセグメントとして表示される。
-- 「確定」を押すと、フォーカス中のデスクトップ入力欄へセグメントが挿入される。
+## スマホから使う準備
 
-実機スマホから使う場合は HTTPS が必要である。
+スマホから使う場合は HTTPS 証明書を用意する。
+ここでは `mkcert` を使う。
 
-## M2 whisper.cpp 認識
+1. PC の LAN ホスト名または LAN IP アドレスを確認する。
 
-実際の音声認識には whisper.cpp model file が必要である。
-多言語 model を指定して daemon を起動する。
+2. 証明書を作る。
 
-```sh
-nix run .#ywhispd -- \
-  --cert ~/.config/ywhisp/certs/lan.pem \
-  --key ~/.config/ywhisp/certs/lan-key.pem \
-  --whisper-model /path/to/ggml-base.bin
-```
+   ```sh
+   mkdir -p ~/.config/ywhisp/certs
+   nix develop .#daemon -c mkcert -install
+   nix develop .#daemon -c mkcert \
+     -cert-file ~/.config/ywhisp/certs/lan.pem \
+     -key-file ~/.config/ywhisp/certs/lan-key.pem \
+     localhost 127.0.0.1 <PCのLANホスト名またはIP>
+   ```
 
-`ywhispd` package は `whisper-cli` を wrapper 経由で見つける。
-開発 shell では `whisper-cpp` も含まれるため、次のように直接起動できる。
+3. Android 端末に mkcert の root CA をインストールする。
 
-```sh
-nix develop .#daemon -c cargo run --manifest-path daemon/Cargo.toml -- \
-  --dev-http \
-  --static-dir pwa/dist \
-  --pairing-code 123456 \
-  --whisper-model /path/to/ggml-base.bin
-```
+   Android Chrome が ywhisp の HTTPS を信頼できるように、mkcert の `rootCA.pem` を Android 側の CA 証明書として入れる。
+   まず PC 側で Android に渡すための `.crt` ファイルを作る。
 
-## M3 テキスト挿入
+   ```sh
+   mkdir -p ~/.config/ywhisp/certs
+   nix develop .#daemon -c sh -c 'cp "$(mkcert -CAROOT)/rootCA.pem" ~/.config/ywhisp/certs/ywhisp-rootCA.crt'
+   ```
 
-`segment.confirm` を受けた daemon は、draft segment を結合してデスクトップへ挿入する。
-挿入は Wayland アプリへ直接 key event を送るのではなく、`wl-copy` で一時的にクリップボードへ置き、uinput keyboard で Ctrl+V を送る。
-挿入後は直前のクリップボード内容を復元する。
+   Android へ渡す方法は、次のどちらかを使う。
 
-開発中にクリップボードやフォーカス中アプリを変更したくない場合は、`--dry-run-text` を指定する。
+   - USB、Quick Share、メールなどで `~/.config/ywhisp/certs/ywhisp-rootCA.crt` を Android へ送る。
+   - 一時的に PC から配信し、Android Chrome で `http://<PCのLANホスト名またはIP>:18080/ywhisp-rootCA.crt` を開く。
 
-```sh
-nix develop .#daemon -c cargo run --manifest-path daemon/Cargo.toml -- \
-  --dev-http \
-  --static-dir pwa/dist \
-  --pairing-code 123456 \
-  --mock-transcript テスト認識 \
-  --dry-run-text
-```
+   一時配信する場合は、PC 側で次を実行する。
 
-PWA で認識セグメントが表示されたあと、「確定」を押すと daemon log に挿入予定のテキストが記録される。
-`--dry-run-text` を外すと、現在フォーカスしている入力欄へ貼り付けられる。
-確定直後の削除は、記録した grapheme 数ぶん Backspace を送って行う。
+   ```sh
+   python3 -m http.server --directory ~/.config/ywhisp/certs 18080
+   ```
 
-## M4 セグメント修正 UI
+   Android 側では、設定アプリで「CA 証明書」を検索し、`ywhisp-rootCA.crt` をインストールする。
+   画面名は Android のバージョンや端末メーカーで変わる。
+   典型的には「セキュリティとプライバシー」から「暗号化と認証情報」または「その他のセキュリティ設定」に進み、「証明書をインストール」から「CA 証明書」を選ぶ。
 
-PWA の「モード」ボタンで `draft` と `immediate` を切り替える。
-現在の mode は上部の状態欄と `state.patch` で同期される。
+   インストール後、Android Chrome で次の URL を開く。
 
-ドラフトモードでは、PTT release ごとに draft segment が PWA の一覧へ追加される。
-不要な segment はタップで削除し、「確定」で残りをまとめてデスクトップへ挿入する。
-「クリア」は draft segment を挿入せずに消す。
+   ```text
+   https://<PCのLANホスト名またはIP>:9443
+   ```
 
-即時モードでは、PTT release ごとに認識結果がすぐデスクトップへ挿入される。
-PWA には挿入済み segment が表示され、削除できるのは stack top、つまり直近 segment だけである。
-直近以外は disabled 表示になる。
-左クリック、右クリック、スクロール、モード切替では削除 stack をクリアする。
+   証明書警告が出なければ、Android 側の準備は完了している。
+   mkcert の root CA は、この PC で作ったローカル証明書を信頼するための証明書である。
+   自分の端末にだけ入れ、不要になったら Android の「信頼できる認証情報」または「ユーザー認証情報」から削除する。
 
-dry-run で両モードを確認するには次を使う。
+4. 音声認識用の whisper.cpp model file を用意する。
 
-```sh
-nix develop .#daemon -c cargo run --manifest-path daemon/Cargo.toml -- \
-  --dev-http \
-  --static-dir pwa/dist \
-  --pairing-code 123456 \
-  --mock-transcript テスト認識 \
-  --dry-run-text
-```
+   ywhisp は whisper.cpp の `ggml` 形式のモデルを使う。
+   最初は多言語の `base` モデルを使う。
+   日本語を認識させる場合は、`.en` が付いた英語専用モデルを選ばない。
 
-期待結果:
+   ```sh
+   mkdir -p ~/.local/share/ywhisp/models
+   curl -L \
+     -o ~/.local/share/ywhisp/models/ggml-base.bin \
+     https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
+   ```
 
-- `draft` で PTT を押して離すと、PWA に draft segment が出る。
-- draft segment をタップすると一覧から消える。
-- draft segment を残して「確定」を押すと、daemon log に挿入予定テキストが出て一覧が空になる。
-- 「モード」を押すと `immediate` になる。
-- `immediate` で PTT を押して離すと、daemon log に挿入予定テキストが出て、挿入済み segment が一覧に出る。
-- 挿入済み segment をタップすると、daemon log に Backspace 削除予定数が出る。
+   ダウンロードできたことを確認する。
 
-## M5 音声コマンドと GNOME 連携
+   ```sh
+   test -s ~/.local/share/ywhisp/models/ggml-base.bin
+   sha1sum ~/.local/share/ywhisp/models/ggml-base.bin
+   ```
 
-command mode では、PTT release で得た認識文字列をコマンド辞書に照合する。
-一致した場合、daemon が action を実行し、PWA には `command.result` が返る。
-一致しない場合は `command_not_found` が返る。
+   `ggml-base.bin` の SHA-1 は `465707469ff3a37a2b9b8d8f89f2f99de7299dac` である。
+   値が違う場合は、ファイルを削除してダウンロードし直す。
 
-`~/.config/ywhisp/config.toml` の例:
+   以降の NixOS 設定では、`whisperModel` にこのパスを指定する。
 
-```toml
-[[commands]]
-phrase = "ブラウザを開く"
+   ```nix
+   services.ywhisp.whisperModel = "/home/<login-user>/.local/share/ywhisp/models/ggml-base.bin";
+   ```
 
-[commands.action]
-type = "launch"
-desktop_id = "firefox.desktop"
+   ほかのモデルを選ぶ場合は、whisper.cpp のモデル一覧を確認し、`whisperModel` をそのファイルのパスに変える。
+   変換済みモデルは <https://huggingface.co/ggerganov/whisper.cpp> にある。
 
-[[commands]]
-phrase = "このタブを閉じる"
+## NixOS で常用する
 
-[commands.action]
-type = "shortcut"
-keys = ["ctrl", "w"]
-
-[[commands]]
-phrase = "このウィンドウを閉じる"
-
-[commands.action]
-type = "dbus"
-method = "CloseFocusedWindow"
-```
-
-`type = "launch"` は `gio launch <desktop_id>` を実行する。
-`type = "shortcut"` は uinput keyboard から指定した key combination を送る。
-`type = "dbus"` は既定で `dev.ywhisp.Shell` の `/dev/ywhisp/Shell` を呼ぶ。
-`type = "spawn"` を使うと任意のコマンドと引数を実行できる。
-
-実機を変更せずに確認するには、固定 transcript と dry-run を使う。
-
-```sh
-nix develop .#daemon -c cargo run --manifest-path daemon/Cargo.toml -- \
-  --dev-http \
-  --static-dir pwa/dist \
-  --pairing-code 123456 \
-  --mock-transcript ブラウザを開く \
-  --dry-run-text \
-  --dry-run-commands
-```
-
-PWA で接続し、「モード」を押して `command` に切り替える。
-PTT を押して離すと、`command.result` が返り、daemon log に dry-run command execution が出る。
-
-GNOME Shell 拡張は `packages.gnomeExtension` として package 化している。
-拡張が有効になると、session bus に `dev.ywhisp.Shell` が公開される。
-常用環境での拡張有効化と NixOS module への統合は M6 で仕上げる。
-
-## M6 NixOS 統合と常用化
-
-flake module から使う場合、`services.ywhisp.package` と `services.ywhisp.gnomeExtensionPackage` は自動でこの flake の package を参照する。
-NixOS 設定例:
+NixOS では flake module をシステム設定に追加する。
+`inputs.ywhisp.url` は、このリポジトリの場所に合わせて変更する。
 
 ```nix
 {
-  inputs.ywhisp.url = "path:/home/ike/workspace/ywhisp";
+  inputs.ywhisp.url = "path:/path/to/ywhisp";
 
   outputs = { self, nixpkgs, ywhisp, ... }: {
     nixosConfigurations.nixos = nixpkgs.lib.nixosSystem {
@@ -227,27 +162,12 @@ NixOS 設定例:
             enable = true;
             openFirewall = true;
             enableGnomeExtension = true;
-            users = [ "ike" ];
-            gnomeEnabledExtensions = [
-              "shell@ywhisp.local"
-              # 既存の GNOME Shell extension を使う場合はここへ追加する。
-            ];
-            certFile = "/home/ike/.config/ywhisp/certs/lan.pem";
-            keyFile = "/home/ike/.config/ywhisp/certs/lan-key.pem";
-            whisperModel = "/home/ike/models/ggml-base.bin";
-            configText = ''
-              [[commands]]
-              phrase = "ブラウザを開く"
-              [commands.action]
-              type = "launch"
-              desktop_id = "firefox.desktop"
+            users = [ "<login-user>" ];
 
-              [[commands]]
-              phrase = "このタブを閉じる"
-              [commands.action]
-              type = "shortcut"
-              keys = ["ctrl", "w"]
-            '';
+            certFile = "/home/<login-user>/.config/ywhisp/certs/lan.pem";
+            keyFile = "/home/<login-user>/.config/ywhisp/certs/lan-key.pem";
+            whisperModel = "/home/<login-user>/.local/share/ywhisp/models/ggml-base.bin";
+            whisperLanguage = "ja";
           };
         }
       ];
@@ -256,120 +176,140 @@ NixOS 設定例:
 }
 ```
 
-反映:
+反映する。
 
 ```sh
 sudo nixos-rebuild switch --flake /path/to/system#nixos
+```
+
+`users` に指定したユーザーは `input` group に追加される。
+グループの反映には再ログインが必要である。
+
+ユーザーサービスを起動し、ログを確認する。
+
+```sh
 systemctl --user daemon-reload
 systemctl --user restart ywhispd.service
 journalctl --user -u ywhispd.service -f
 ```
 
-期待結果:
+ログに listen address と pairing code が出れば、PC 側は起動している。
 
-- `/dev/uinput` の udev rule が入り、input group から仮想 mouse/keyboard を作れる。
-- `users` に指定したユーザーは `input` group に入る。反映には再ログインが必要である。
-- firewall を開く設定なら `9443/tcp` が許可される。
-- `ywhispd.service` が user service として起動し、journal に pairing code と listen address が出る。
-- GNOME Shell extension package が system package として入る。
-- `enableGnomeExtension = true` の場合、dconf profile で `shell@ywhisp.local` が enabled extension に入る。
-
-GNOME Shell extension の D-Bus interface を確認する。
+GNOME Shell 拡張の D-Bus interface を確認する場合は次を実行する。
 
 ```sh
 busctl --user introspect dev.ywhisp.Shell /dev/ywhisp/Shell
 ```
 
-`enableGnomeExtension = true` は GNOME Shell の `enabled-extensions` を dconf profile で管理する。
-他の拡張も使う場合は、`gnomeEnabledExtensions` にそれらの UUID も含める。
+## スマホを接続する
 
-PWA は接続中に Screen Wake Lock を要求する。
-画面が表示状態に戻ると Wake Lock を再取得する。
-WebSocket は `client.ping` / `daemon.pong` で半開きを検知し、応答が途絶えると自動で再接続する。
-保存済み token が無効な場合は token を破棄して再ペアリングへ戻る。
+Android Chrome で次の URL を開く。
+
+```text
+https://<PCのLANホスト名またはIP>:9443
+```
+
+daemon のログに出た pairing code を入力する。
+接続後、Android Chrome のメニューから「ホーム画面に追加」を選ぶと、PWA として起動できる。
+
+接続中の PWA は Screen Wake Lock を要求する。
+WebSocket が切れた場合は自動で再接続する。
+保存済み token が無効な場合は、再ペアリング画面に戻る。
+
+## テキスト入力の使い方
+
+PWA には `draft`、`immediate`、`command` の三つのモードがある。
+
+`draft` は、PTT を離すたびに認識結果を下書きとして追加する。
+不要なセグメントはタップで削除できる。
+「確定」を押すと、残ったセグメントをまとめて PC のフォーカス中の入力欄へ挿入する。
+
+`immediate` は、PTT を離すたびに認識結果をすぐ入力欄へ挿入する。
+直近のセグメントだけをタップで削除できる。
+左クリック、右クリック、スクロール、モード切替を行うと、削除できる直近セグメントの記録は消える。
+
+テキスト挿入は `wl-copy` と `wl-paste` でクリップボードを一時的に使い、uinput keyboard で貼り付けショートカットを送る。
+挿入後は直前のクリップボード内容を復元する。
+
+## 音声コマンドを使う
+
+`command` モードでは、認識したフレーズをコマンド辞書に照合する。
+辞書は `services.ywhisp.configText` か `services.ywhisp.configFile` で設定する。
+どちらも指定しない場合は、既定のコマンドが使われる。
+
+設定例:
+
+```nix
+services.ywhisp.configText = ''
+  [[commands]]
+  phrase = "ブラウザを開く"
+  [commands.action]
+  type = "launch"
+  desktop_id = "firefox.desktop"
+
+  [[commands]]
+  phrase = "このタブを閉じる"
+  [commands.action]
+  type = "shortcut"
+  keys = ["ctrl", "w"]
+
+  [[commands]]
+  phrase = "このウィンドウを閉じる"
+  [commands.action]
+  type = "dbus"
+  method = "CloseFocusedWindow"
+'';
+```
+
+使える action は次の四つである。
+
+- `launch`：`gio launch <desktop_id>` でアプリを起動する。
+- `shortcut`：uinput keyboard からキー入力を送る。
+- `dbus`：既定では GNOME Shell 拡張の `dev.ywhisp.Shell` を呼ぶ。
+- `spawn`：指定したコマンドと引数を実行する。
+
+`spawn` は任意のコマンドを実行する。
+信頼できる設定ファイルだけで使う。
+
+## うまく動かないとき
+
+ペアリング画面に戻る場合は、daemon のログに出ている最新の pairing code を使う。
 pairing code の失敗は daemon process ごとに 10 回までである。
 
-Android Chrome では、HTTPS の ywhisp URL を開き、ブラウザメニューから「ホーム画面に追加」を選ぶ。
-ホーム画面から起動すると PWA manifest と Service Worker により単独アプリ風に開く。
+スマホでマイクが使えない場合は、HTTPS で開いているか、Android 側に mkcert root CA が入っているかを確認する。
 
-## mock 入力
+認識結果が空になったり、無音なのに `you` だけが出たりする場合は、最新の daemon と PWA を再ビルドしているか確認する。
+daemon は短すぎる音声と無音に近い音声を認識対象から外し、既定で `whisperLanguage = "ja";` を使う。
+英語など別の言語を使う場合は、`whisperLanguage` を対象言語コードか `auto` に変更する。
 
-実機スマホなしで daemon のポインタ経路を確認するには、FIFO を作って daemon に渡す。
+テキスト挿入やショートカットが効かない場合は、ユーザーが `input` group に入っているかを確認する。
+NixOS module で `users = [ "<login-user>" ];` を設定したあと、再ログインする必要がある。
 
-```sh
-mkfifo /tmp/ywhispd.fifo
-nix develop .#daemon -c cargo run --manifest-path daemon/Cargo.toml -- \
-  --dev-http \
-  --static-dir pwa/dist \
-  --mock-fifo /tmp/ywhispd.fifo
-```
-
-別 terminal から次を送る。
+GNOME Shell 操作が効かない場合は、拡張が有効になっているかを確認する。
 
 ```sh
-printf 'move 20 0\nclick left\nscroll 0 -1\n' > /tmp/ywhispd.fifo
+busctl --user introspect dev.ywhisp.Shell /dev/ywhisp/Shell
 ```
 
-`/dev/uinput` を使える権限があれば実際にポインタが動く。
-権限がない場合は daemon が dry-run として log に記録する。
+デスクトップを変更せずに確認したい場合は、`dryRunText = true;` と `dryRunCommands = true;` を一時的に設定する。
 
-単発の mock event も実行できる。
+## 開発者向け
+
+内部構造、プロトコル、マイルストーンごとの設計判断は次の文書を参照する。
+
+- [docs/architecture.md](docs/architecture.md)
+- [docs/protocol.md](docs/protocol.md)
+- [docs/adr/](docs/adr/)
+- [gnome-extension/README.md](gnome-extension/README.md)
+
+開発時の検証コマンドは次の通りである。
 
 ```sh
-nix develop .#daemon -c cargo run --manifest-path daemon/Cargo.toml -- mock move 10 0
+nix develop .#daemon -c sh -c 'cd daemon && cargo fmt --all --check'
+nix develop .#daemon -c cargo clippy --manifest-path daemon/Cargo.toml --all-targets -- -D warnings
+nix develop .#daemon -c cargo test --manifest-path daemon/Cargo.toml
+nix develop .#pwa -c npm --prefix pwa run lint
+nix develop .#pwa -c npm --prefix pwa run build
+nix build .#ywhispd
+nix flake check
 ```
-
-## PWA プレビューのみ
-
-PWA build 後に次を実行する。
-
-```sh
-nix develop .#pwa -c npm --prefix pwa run dev
-```
-
-この preview server は static file の確認専用であり、WebSocket やポインタ操作は提供しない。
-M1 の動作確認には `ywhispd` を起動する。
-
-## 証明書方針
-
-スマホの `getUserMedia` と PWA 実行のため、LAN 上の実機確認では HTTPS が必要である。
-第一実装では mkcert を使う。
-
-1. `mkcert` を用意する。
-2. PC の LAN 名または IP アドレスを確認する。
-3. daemon host 用の証明書を作る。
-
-```sh
-mkdir -p ~/.config/ywhisp/certs
-mkcert -install
-mkcert -cert-file ~/.config/ywhisp/certs/lan.pem \
-  -key-file ~/.config/ywhisp/certs/lan-key.pem \
-  localhost 127.0.0.1 <PCのLANホスト名またはIP>
-```
-
-4. Android 端末に mkcert root CA をインストールする。
-   root CA の場所は次で確認できる。
-
-```sh
-mkcert -CAROOT
-```
-
-5. HTTPS で daemon を起動する。
-
-```sh
-nix run .#ywhispd -- \
-  --cert ~/.config/ywhisp/certs/lan.pem \
-  --key ~/.config/ywhisp/certs/lan-key.pem
-```
-
-Tailscale 証明書は将来の代替手段として扱う。
-第一実装では mkcert を使う。
-
-## NixOS module
-
-flake は `nixosModules.ywhisp` を公開する。
-M1 では package、port、certFile、keyFile、mockFifo、firewall option、uinput udev rule、systemd user service の骨格を含める。
-M2 では `whisperModel` と `mockTranscript` option を追加している。
-M3 では `wlCopyCommand`、`wlPasteCommand`、`dryRunText` option を追加している。
-M5 では `configFile` と `dryRunCommands` option を追加している。
-M6 では `listenAddress`、`configText`、`logLevel`、GNOME extension package install、systemd user service logging を追加している。

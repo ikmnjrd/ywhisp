@@ -31,6 +31,7 @@ pub struct ServeConfig {
 pub struct SpeechConfig {
     pub whisper_command: PathBuf,
     pub whisper_model: Option<PathBuf>,
+    pub whisper_language: String,
     pub mock_transcript: Option<String>,
 }
 
@@ -58,6 +59,7 @@ struct ServeArgs {
     pairing_code: Option<String>,
     whisper_command: PathBuf,
     whisper_model: Option<PathBuf>,
+    whisper_language: String,
     mock_transcript: Option<String>,
     wl_copy_command: PathBuf,
     wl_paste_command: PathBuf,
@@ -81,6 +83,8 @@ impl ServeArgs {
             whisper_command: std::env::var_os("YWHISPD_WHISPER_COMMAND")
                 .map_or_else(|| PathBuf::from("whisper-cli"), PathBuf::from),
             whisper_model: std::env::var_os("YWHISPD_WHISPER_MODEL").map(PathBuf::from),
+            whisper_language: std::env::var("YWHISPD_WHISPER_LANGUAGE")
+                .unwrap_or_else(|_| "ja".to_string()),
             mock_transcript: None,
             wl_copy_command: std::env::var_os("YWHISPD_WL_COPY")
                 .map_or_else(|| PathBuf::from("wl-copy"), PathBuf::from),
@@ -104,6 +108,7 @@ impl ServeArgs {
             speech: SpeechConfig {
                 whisper_command: self.whisper_command,
                 whisper_model: self.whisper_model,
+                whisper_language: self.whisper_language,
                 mock_transcript: self.mock_transcript,
             },
             text: TextConfig {
@@ -198,6 +203,9 @@ fn parse_serve(args: &[String]) -> anyhow::Result<ServeConfig> {
             "--whisper-model" => {
                 parsed.whisper_model = Some(path_value(args, &mut index, "--whisper-model")?);
             }
+            "--whisper-language" => {
+                parsed.whisper_language = take_value(args, &mut index, "--whisper-language")?;
+            }
             "--mock-transcript" => {
                 parsed.mock_transcript = Some(take_value(args, &mut index, "--mock-transcript")?);
             }
@@ -278,7 +286,7 @@ fn path_value(args: &[String], index: &mut usize, name: &str) -> anyhow::Result<
 
 fn help_text() -> &'static str {
     "usage:
-  ywhispd --cert cert.pem --key key.pem [--listen-address 0.0.0.0] [--listen-port 9443] [--static-dir pwa/dist] [--mock-fifo /tmp/ywhispd.fifo] [--pairing-code 123456] [--whisper-model model.bin] [--config ~/.config/ywhisp/config.toml] [--dry-run-text] [--dry-run-commands]
+  ywhispd --cert cert.pem --key key.pem [--listen-address 0.0.0.0] [--listen-port 9443] [--static-dir pwa/dist] [--mock-fifo /tmp/ywhispd.fifo] [--pairing-code 123456] [--whisper-model model.bin] [--whisper-language ja] [--config ~/.config/ywhisp/config.toml] [--dry-run-text] [--dry-run-commands]
   ywhispd --dev-http [--listen-address 127.0.0.1] [--listen-port 9443]
   ywhispd mock move <dx> <dy>
   ywhispd mock scroll <dx> <dy>

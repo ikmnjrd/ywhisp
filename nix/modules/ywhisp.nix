@@ -86,6 +86,12 @@ in
       description = "whisper.cpp model file used for speech recognition.";
     };
 
+    whisperLanguage = lib.mkOption {
+      type = lib.types.str;
+      default = "ja";
+      description = "Language code passed to whisper.cpp. Use auto for language detection.";
+    };
+
     mockTranscript = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -214,6 +220,7 @@ in
         ]
         ++ lib.optionals (cfg.mockFifo != null) [ "--mock-fifo" (toString cfg.mockFifo) ]
         ++ lib.optionals (cfg.whisperModel != null) [ "--whisper-model" (toString cfg.whisperModel) ]
+        ++ [ "--whisper-language" cfg.whisperLanguage ]
         ++ lib.optionals (cfg.mockTranscript != null) [ "--mock-transcript" cfg.mockTranscript ]
         ++ lib.optionals (cfg.wlCopyCommand != null) [ "--wl-copy" (toString cfg.wlCopyCommand) ]
         ++ lib.optionals (cfg.wlPasteCommand != null) [ "--wl-paste" (toString cfg.wlPasteCommand) ]

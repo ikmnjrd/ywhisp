@@ -50,6 +50,7 @@ let reconnectTimer: number | null = null;
 let heartbeatTimer: number | null = null;
 let reconnectAttempts = 0;
 let attemptedResume = false;
+let authorized = false;
 let lastMessageAt = 0;
 let shouldReconnect = false;
 let lastPoint: { x: number; y: number; pointerId: number } | null = null;
@@ -73,6 +74,8 @@ if (segments) {
   segments.replaceChildren(emptySegmentHint());
 }
 
+setAuthorized(false);
+
 if (wsUrlInput) {
   wsUrlInput.value = defaultWsUrl();
 }
@@ -87,6 +90,7 @@ disconnectButton?.addEventListener("click", () => {
   clearReconnectTimer();
   clearHeartbeat();
   void releaseWakeLock();
+  setAuthorized(false);
   socket?.close();
   socket = null;
   setConnectionStatus("切断");
@@ -182,6 +186,7 @@ function connect(): void {
   }
 
   socket?.close();
+  setAuthorized(false);
   socket = new WebSocket(wsUrlInput.value);
   socket.binaryType = "arraybuffer";
   attemptedResume = false;
@@ -228,6 +233,7 @@ function connect(): void {
 
   socket.addEventListener("close", () => {
     socket = null;
+    setAuthorized(false);
     clearHeartbeat();
     setConnectionStatus("切断");
     if (shouldReconnect) {
@@ -251,6 +257,7 @@ function handleMessage(envelope: Envelope): void {
       if (typeof token === "string") {
         localStorage.setItem("ywhisp.pairingToken", token);
       }
+      setAuthorized(true);
       setConnectionStatus("接続済み");
       sendJson("state.subscribe", {});
       break;
@@ -311,6 +318,7 @@ function handleMessage(envelope: Envelope): void {
       if (code === "unauthorized" && attemptedResume) {
         localStorage.removeItem("ywhisp.pairingToken");
         attemptedResume = false;
+        setAuthorized(false);
         const pairingCode = pairingCodeInput?.value.trim();
         if (pairingCode) {
           sendJson("auth.pair_confirm", { pairingCode });
@@ -328,6 +336,9 @@ function handleMessage(envelope: Envelope): void {
 }
 
 function sendButton(button: string, action: "press" | "release" | "click"): void {
+  if (!authorized) {
+    return;
+  }
   sendJson("button.event", { button, action });
 }
 
@@ -347,7 +358,7 @@ function sendJson(type: string, payload: Record<string, unknown>): void {
 }
 
 function sendPointerDelta(dx: number, dy: number): void {
-  if (!socket || socket.readyState !== WebSocket.OPEN) {
+  if (!authorized || !socket || socket.readyState !== WebSocket.OPEN) {
     return;
   }
 
@@ -366,7 +377,7 @@ function sendPointerDelta(dx: number, dy: number): void {
 }
 
 function sendAudioPcm(payload: ArrayBuffer): void {
-  if (!socket || socket.readyState !== WebSocket.OPEN || payload.byteLength === 0) {
+  if (!authorized || !pttActive || !socket || socket.readyState !== WebSocket.OPEN || payload.byteLength === 0) {
     return;
   }
 
@@ -388,14 +399,20 @@ function sendAudioPcm(payload: ArrayBuffer): void {
 }
 
 async function beginPtt(): Promise<void> {
-  if (pttActive) {
+  if (pttActive || !authorized) {
     return;
   }
 
-  pttActive = true;
-  await ensureAudioCapture();
-  audioNode?.port.postMessage({ type: "set-active", active: true });
-  sendButton("ptt", "press");
+  try {
+    await ensureAudioCapture();
+    pttActive = true;
+    sendButton("ptt", "press");
+    audioNode?.port.postMessage({ type: "set-active", active: true });
+  } catch (error) {
+    pttActive = false;
+    setConnectionStatus("マイク開始失敗");
+    console.warn("audio capture failed", error);
+  }
 }
 
 function endPtt(): void {
@@ -406,6 +423,13 @@ function endPtt(): void {
   pttActive = false;
   audioNode?.port.postMessage({ type: "set-active", active: false });
   sendButton("ptt", "release");
+}
+
+function setAuthorized(value: boolean): void {
+  authorized = value;
+  if (pttButton) {
+    pttButton.disabled = !value;
+  }
 }
 
 async function ensureAudioCapture(): Promise<void> {
