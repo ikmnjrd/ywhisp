@@ -5,22 +5,23 @@ use crate::speech::Transcriber;
 use crate::text::{grapheme_count, TextInjector};
 use anyhow::{anyhow, bail, Context};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::response::IntoResponse;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use axum_server::tls_rustls::RustlsConfig;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
-use tower_http::services::ServeDir;
 use tracing::{debug, error, info, warn};
 use ywhisp_protocol::{
     BinaryFrameKind, DictationMode, SegmentState, BINARY_FRAME_VERSION, BINARY_MAGIC,
@@ -35,6 +36,13 @@ struct AppState {
     command_runner: Arc<CommandRunner>,
     session: Arc<AsyncMutex<SessionState>>,
     auth: Arc<AuthState>,
+    static_files: Arc<HashMap<String, StaticFile>>,
+}
+
+struct StaticFile {
+    body: Vec<u8>,
+    mime: &'static str,
+    etag: String,
 }
 
 struct SessionState {
@@ -81,10 +89,10 @@ struct AuthState {
 const MAX_PAIRING_ATTEMPTS: u64 = 10;
 
 impl AuthState {
-    fn new(pairing_code: Option<String>) -> Self {
+    fn new(pairing_code: Option<String>, resume_token: Option<String>) -> Self {
         Self {
             pairing_code: pairing_code.unwrap_or_else(generate_pairing_code),
-            resume_token: generate_token(),
+            resume_token: resume_token.unwrap_or_else(generate_token),
             seq: AtomicU64::new(1),
             failed_pair_attempts: AtomicU64::new(0),
         }
@@ -134,9 +142,17 @@ pub async fn serve(
     text_injector: Arc<TextInjector>,
     command_runner: Arc<CommandRunner>,
 ) -> anyhow::Result<()> {
-    validate_static_dir(&config.static_dir).await?;
+    let static_files = Arc::new(load_static_files(&config.static_dir)?);
+    info!(
+        files = static_files.len(),
+        "loaded static assets into memory"
+    );
 
-    let auth = Arc::new(AuthState::new(config.pairing_code.clone()));
+    let resume_token = load_or_create_resume_token(&config.state_dir);
+    let auth = Arc::new(AuthState::new(
+        config.pairing_code.clone(),
+        Some(resume_token),
+    ));
     warn!(pairing_code = %auth.pairing_code, "pairing code ready");
 
     let state = AppState {
@@ -146,19 +162,23 @@ pub async fn serve(
         command_runner,
         session: Arc::new(AsyncMutex::new(SessionState::default())),
         auth,
+        static_files,
     };
-    let static_dir = config.static_dir.clone();
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/ws", get(ws_handler))
-        .fallback_service(ServeDir::new(static_dir))
+        .fallback(static_handler)
         .with_state(state);
 
     if config.dev_http {
         warn!("serving over HTTP because --dev-http is set");
         let listener = TcpListener::bind(config.listen_addr).await?;
         info!(listen = %config.listen_addr, "listening");
-        axum::serve(listener, app).await?;
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await?;
         return Ok(());
     }
 
@@ -187,26 +207,105 @@ pub async fn serve(
     Ok(())
 }
 
-async fn validate_static_dir(path: &PathBuf) -> anyhow::Result<()> {
-    let meta = tokio::fs::metadata(path)
-        .await
-        .with_context(|| format!("failed to read static dir {}", path.display()))?;
-    if !meta.is_dir() {
-        bail!("static dir is not a directory: {}", path.display());
+/// 静的ファイルを起動時にメモリへ読み込む。
+/// nix store 由来のファイルは mtime がエポック固定で、Last-Modified ベースの
+/// 再検証だと内容が変わっても 304 になり続けるため、内容ハッシュの `ETag` で配信する。
+fn load_static_files(dir: &Path) -> anyhow::Result<HashMap<String, StaticFile>> {
+    use std::hash::{Hash, Hasher};
+
+    let mut files = HashMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let entries = std::fs::read_dir(&current)
+            .with_context(|| format!("failed to read static dir {}", current.display()))?;
+        for entry in entries {
+            let path = entry?.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let body = std::fs::read(&path)
+                .with_context(|| format!("failed to read static file {}", path.display()))?;
+            let key = format!(
+                "/{}",
+                path.strip_prefix(dir)
+                    .expect("walked path is under static dir")
+                    .to_string_lossy()
+            );
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            body.hash(&mut hasher);
+            let etag = format!("\"{:016x}\"", hasher.finish());
+            let mime = mime_for_path(&path);
+            files.insert(key, StaticFile { body, mime, etag });
+        }
     }
-    Ok(())
+    if !files.contains_key("/index.html") {
+        bail!("static dir has no index.html: {}", dir.display());
+    }
+    Ok(files)
+}
+
+fn mime_for_path(path: &Path) -> &'static str {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript",
+        Some("css") => "text/css",
+        Some("svg") => "image/svg+xml",
+        Some("webmanifest" | "json") => "application/manifest+json",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn static_handler(State(state): State<AppState>, uri: Uri, headers: HeaderMap) -> Response {
+    let path = if uri.path() == "/" {
+        "/index.html"
+    } else {
+        uri.path()
+    };
+    let Some(file) = state.static_files.get(path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let etag_matches = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(',').any(|tag| tag.trim() == file.etag));
+
+    let mut response = if etag_matches {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, HeaderValue::from_static(file.mime))],
+            file.body.clone(),
+        )
+            .into_response()
+    };
+    let response_headers = response.headers_mut();
+    if let Ok(etag) = HeaderValue::from_str(&file.etag) {
+        response_headers.insert(header::ETAG, etag);
+    }
+    response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
 }
 
 async fn healthz() -> Json<Value> {
     Json(json!({ "ok": true, "name": "ywhispd" }))
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_socket(socket, state, peer))
 }
 
-async fn handle_socket(mut socket: WebSocket, state: AppState) {
+async fn handle_socket(mut socket: WebSocket, state: AppState, peer: SocketAddr) {
     let mut authorized = false;
+    info!(%peer, "websocket connected");
 
     if let Err(error) = send_event(
         &mut socket,
@@ -259,6 +358,8 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
             .await;
         }
     }
+
+    info!(%peer, authorized, "websocket disconnected");
 }
 
 async fn handle_text(
@@ -271,7 +372,14 @@ async fn handle_text(
     let envelope: Envelope = serde_json::from_str(text).context("invalid JSON envelope")?;
 
     match envelope.message_type.as_str() {
-        "client.hello" => Ok(()),
+        "client.hello" => {
+            log_client_hello(&envelope.payload);
+            Ok(())
+        }
+        "client.log" => {
+            info!(payload = %envelope.payload, "client log");
+            Ok(())
+        }
         "client.ping" => {
             send_event(
                 socket,
@@ -301,6 +409,7 @@ async fn handle_text(
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             if !state.auth.pairing_allowed() {
+                warn!("pairing rejected: too many failed attempts; restart ywhispd to retry");
                 send_error(
                     socket,
                     state,
@@ -312,9 +421,11 @@ async fn handle_text(
             } else if code == state.auth.pairing_code {
                 state.auth.record_pairing_result(true);
                 *authorized = true;
+                info!("client paired with pairing code");
                 send_paired_and_snapshot(socket, state, session, &envelope.id).await
             } else {
                 state.auth.record_pairing_result(false);
+                warn!("pairing rejected: invalid pairing code");
                 send_error(
                     socket,
                     state,
@@ -333,8 +444,10 @@ async fn handle_text(
                 .unwrap_or_default();
             if token == state.auth.resume_token {
                 *authorized = true;
+                info!("client resumed with stored token");
                 send_paired_and_snapshot(socket, state, session, &envelope.id).await
             } else {
+                warn!("resume rejected: invalid pairing token; client must pair again");
                 send_error(
                     socket,
                     state,
@@ -363,6 +476,7 @@ async fn handle_authorized_text(
         "pointer.scroll" => {
             let dx = get_i32(&envelope.payload, "dx")?;
             let dy = get_i32(&envelope.payload, "dy")?;
+            info!(dx, dy, "pointer scroll");
             clear_inserted_stack(socket, state, session, Some(&envelope.id)).await?;
             state
                 .pointer
@@ -464,6 +578,7 @@ async fn handle_button(
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("click");
+    info!(?button, action, "button event");
 
     {
         let mut pointer = state
@@ -1078,6 +1193,18 @@ async fn send_event(
     Ok(())
 }
 
+fn log_client_hello(payload: &Value) {
+    let name = payload
+        .get("clientName")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let version = payload
+        .get("clientVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    info!(client = name, version, "client hello");
+}
+
 fn ensure_authorized(authorized: bool) -> anyhow::Result<()> {
     if authorized {
         Ok(())
@@ -1108,6 +1235,51 @@ fn generate_token() -> String {
     format!("yw_{bytes}")
 }
 
+fn load_or_create_resume_token(state_dir: &Path) -> String {
+    let path = state_dir.join("resume-token");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let token = text.trim();
+            if !token.is_empty() {
+                info!(path = %path.display(), "loaded resume token");
+                return token.to_string();
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            warn!(%error, path = %path.display(), "failed to read resume token; generating a new one");
+        }
+    }
+
+    let token = generate_token();
+    if let Err(error) = persist_resume_token(&path, &token) {
+        warn!(
+            %error,
+            path = %path.display(),
+            "failed to persist resume token; clients must pair again after the next restart"
+        );
+    }
+    token
+}
+
+fn persist_resume_token(path: &Path, token: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(token.as_bytes())?;
+    file.write_all(b"\n")
+}
+
 fn unix_timestamp_string() -> String {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1135,8 +1307,23 @@ mod tests {
     }
 
     #[test]
+    fn resume_token_round_trips_via_state_dir() {
+        let dir =
+            std::path::PathBuf::from(format!("/tmp/ywhisp-state-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let first = super::load_or_create_resume_token(&dir);
+        let second = super::load_or_create_resume_token(&dir);
+
+        assert!(first.starts_with("yw_"));
+        assert_eq!(first, second);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn pairing_attempts_are_limited() {
-        let auth = AuthState::new(Some("123456".to_string()));
+        let auth = AuthState::new(Some("123456".to_string()), None);
         for _ in 0..super::MAX_PAIRING_ATTEMPTS {
             assert!(auth.pairing_allowed());
             auth.record_pairing_result(false);
@@ -1163,7 +1350,8 @@ mod tests {
             })),
             command_runner: test_command_runner(),
             session: Arc::new(tokio::sync::Mutex::new(SessionState::default())),
-            auth: Arc::new(AuthState::new(None)),
+            auth: Arc::new(AuthState::new(None, None)),
+            static_files: Arc::new(std::collections::HashMap::new()),
         };
         let frame = [
             BINARY_MAGIC,
@@ -1202,7 +1390,8 @@ mod tests {
             })),
             command_runner: test_command_runner(),
             session: Arc::new(tokio::sync::Mutex::new(SessionState::default())),
-            auth: Arc::new(AuthState::new(None)),
+            auth: Arc::new(AuthState::new(None, None)),
+            static_files: Arc::new(std::collections::HashMap::new()),
         };
         let mut session = SessionState {
             ptt_active: true,

@@ -3,47 +3,94 @@ use evdev::{
     uinput::VirtualDevice, AttributeSet, EventType, InputEvent, KeyCode, RelativeAxisCode,
 };
 use std::io;
-use tracing::{info, warn};
+use std::time::{Duration, Instant};
+use tracing::{debug, info, warn};
+
+/// ブート直後は udev/logind による /dev/uinput の ACL 付与より先に起動する
+/// ことがあるため、open に失敗してもこの間隔で再取得を試みる。
+const UINPUT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// ボタンやキーの押下と解放を同一フレームや同時刻で送ると、libinput や
+/// アプリ側で潰れることがある。実デバイス相当の間隔を空けて別フレームで送る。
+const KEY_EVENT_INTERVAL: Duration = Duration::from_millis(12);
 
 pub struct PointerController {
-    backend: PointerBackend,
-    keyboard: KeyboardBackend,
+    pointer: UinputDevice,
+    keyboard: UinputDevice,
 }
 
-enum PointerBackend {
-    Uinput(VirtualDevice),
-    DryRun,
+struct UinputDevice {
+    label: &'static str,
+    build: fn() -> io::Result<VirtualDevice>,
+    state: UinputState,
 }
 
-enum KeyboardBackend {
-    Uinput(VirtualDevice),
-    DryRun,
+enum UinputState {
+    Ready(VirtualDevice),
+    Unavailable { next_retry_at: Instant },
+}
+
+impl UinputDevice {
+    fn new(label: &'static str, build: fn() -> io::Result<VirtualDevice>) -> Self {
+        let state = match build() {
+            Ok(device) => {
+                info!(
+                    device = label,
+                    "created ywhisp virtual device via /dev/uinput"
+                );
+                UinputState::Ready(device)
+            }
+            Err(error) => {
+                warn!(
+                    %error,
+                    device = label,
+                    "uinput unavailable; events will be logged only until it can be opened"
+                );
+                UinputState::Unavailable {
+                    next_retry_at: Instant::now() + UINPUT_RETRY_INTERVAL,
+                }
+            }
+        };
+        Self {
+            label,
+            build,
+            state,
+        }
+    }
+
+    fn device(&mut self) -> Option<&mut VirtualDevice> {
+        if let UinputState::Unavailable { next_retry_at } = &mut self.state {
+            if Instant::now() < *next_retry_at {
+                return None;
+            }
+            match (self.build)() {
+                Ok(device) => {
+                    info!(
+                        device = self.label,
+                        "created ywhisp virtual device via /dev/uinput"
+                    );
+                    self.state = UinputState::Ready(device);
+                }
+                Err(error) => {
+                    debug!(%error, device = self.label, "uinput still unavailable");
+                    *next_retry_at = Instant::now() + UINPUT_RETRY_INTERVAL;
+                    return None;
+                }
+            }
+        }
+        match &mut self.state {
+            UinputState::Ready(device) => Some(device),
+            UinputState::Unavailable { .. } => None,
+        }
+    }
 }
 
 impl PointerController {
     #[must_use]
     pub fn new() -> Self {
-        match build_virtual_mouse() {
-            Ok(device) => {
-                info!("created ywhisp virtual mouse via /dev/uinput");
-                Self {
-                    backend: PointerBackend::Uinput(device),
-                    keyboard: build_virtual_keyboard().map_or_else(
-                        |error| {
-                            warn!(%error, "keyboard uinput unavailable; key events will be logged only");
-                            KeyboardBackend::DryRun
-                        },
-                        KeyboardBackend::Uinput,
-                    ),
-                }
-            }
-            Err(error) => {
-                warn!(%error, "uinput unavailable; pointer events will be logged only");
-                Self {
-                    backend: PointerBackend::DryRun,
-                    keyboard: KeyboardBackend::DryRun,
-                }
-            }
+        Self {
+            pointer: UinputDevice::new("pointer", build_virtual_mouse),
+            keyboard: UinputDevice::new("keyboard", build_virtual_keyboard),
         }
     }
 
@@ -54,7 +101,7 @@ impl PointerController {
             key_event(KeyCode::KEY_V, false),
             key_event(KeyCode::KEY_LEFTCTRL, false),
         ];
-        self.emit_key("paste", &events)
+        self.emit_key_sequence("paste", &events)
     }
 
     pub fn backspace(&mut self, count: usize) -> io::Result<()> {
@@ -63,7 +110,7 @@ impl PointerController {
                 key_event(KeyCode::KEY_BACKSPACE, true),
                 key_event(KeyCode::KEY_BACKSPACE, false),
             ];
-            self.emit_key("backspace", &events)?;
+            self.emit_key_sequence("backspace", &events)?;
         }
         Ok(())
     }
@@ -78,7 +125,7 @@ impl PointerController {
             .map(|code| key_event(*code, true))
             .collect::<Vec<_>>();
         events.extend(key_codes.iter().rev().map(|code| key_event(*code, false)));
-        self.emit_key("shortcut", &events)
+        self.emit_key_sequence("shortcut", &events)
     }
 
     pub fn move_relative(&mut self, dx: i32, dy: i32) -> io::Result<()> {
@@ -99,11 +146,9 @@ impl PointerController {
 
     pub fn click(&mut self, button: PointerButton) -> io::Result<()> {
         let code = key_code(button);
-        let events = [
-            InputEvent::new_now(EventType::KEY.0, code.0, 1),
-            InputEvent::new_now(EventType::KEY.0, code.0, 0),
-        ];
-        self.emit("click", &events)
+        self.emit("click", &[InputEvent::new_now(EventType::KEY.0, code.0, 1)])?;
+        std::thread::sleep(KEY_EVENT_INTERVAL);
+        self.emit("click", &[InputEvent::new_now(EventType::KEY.0, code.0, 0)])
     }
 
     pub fn button(&mut self, button: PointerButton, pressed: bool) -> io::Result<()> {
@@ -114,23 +159,26 @@ impl PointerController {
     }
 
     fn emit(&mut self, label: &'static str, events: &[InputEvent]) -> io::Result<()> {
-        match &mut self.backend {
-            PointerBackend::Uinput(device) => device.emit(events),
-            PointerBackend::DryRun => {
-                info!(event = label, count = events.len(), "dry-run pointer event");
-                Ok(())
-            }
+        if let Some(device) = self.pointer.device() {
+            return device.emit(events);
         }
+        info!(event = label, count = events.len(), "dry-run pointer event");
+        Ok(())
     }
 
-    fn emit_key(&mut self, label: &'static str, events: &[InputEvent]) -> io::Result<()> {
-        match &mut self.keyboard {
-            KeyboardBackend::Uinput(device) => device.emit(events),
-            KeyboardBackend::DryRun => {
-                info!(event = label, count = events.len(), "dry-run key event");
-                Ok(())
+    /// 各キーイベントを個別のフレーム(`SYN_REPORT` 区切り)として間隔を空けて送る。
+    fn emit_key_sequence(&mut self, label: &'static str, events: &[InputEvent]) -> io::Result<()> {
+        let Some(device) = self.keyboard.device() else {
+            info!(event = label, count = events.len(), "dry-run key event");
+            return Ok(());
+        };
+        for (index, event) in events.iter().enumerate() {
+            if index > 0 {
+                std::thread::sleep(KEY_EVENT_INTERVAL);
             }
+            device.emit(std::slice::from_ref(event))?;
         }
+        Ok(())
     }
 }
 

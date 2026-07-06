@@ -11,7 +11,7 @@ const CHANNELS: u16 = 1;
 const BITS_PER_SAMPLE: u16 = 16;
 const MIN_AUDIO_MS: u64 = 300;
 const MIN_RMS: f64 = 35.0;
-const MIN_PEAK: i16 = 250;
+const MIN_PEAK: u32 = 250;
 
 pub struct Transcriber {
     config: SpeechConfig,
@@ -64,7 +64,7 @@ impl Transcriber {
 #[derive(Debug, Clone, Copy)]
 struct AudioStats {
     duration_ms: u64,
-    peak: i16,
+    peak: u32,
     rms: f64,
 }
 
@@ -75,7 +75,7 @@ impl AudioStats {
             .map(|sample| sample.unsigned_abs())
             .max()
             .unwrap_or(0)
-            .min(i16::MAX as u16) as i16;
+            .into();
         let sum_squares = pcm
             .iter()
             .map(|sample| {
@@ -86,9 +86,11 @@ impl AudioStats {
         let rms = if pcm.is_empty() {
             0.0
         } else {
-            (sum_squares / pcm.len() as f64).sqrt()
+            let sample_count = u32::try_from(pcm.len()).unwrap_or(u32::MAX);
+            (sum_squares / f64::from(sample_count)).sqrt()
         };
-        let duration_ms = (pcm.len() as u64 * 1000) / u64::from(SAMPLE_RATE);
+        let duration_ms =
+            (u64::try_from(pcm.len()).unwrap_or(u64::MAX) * 1000) / u64::from(SAMPLE_RATE);
 
         Self {
             duration_ms,
@@ -217,7 +219,7 @@ mod tests {
         });
 
         let error = transcriber
-            .recognize(&[0])
+            .recognize(&vec![1000; 16_000])
             .await
             .expect_err("missing model should fail before whisper-cli");
 
@@ -232,7 +234,8 @@ mod tests {
 
     #[test]
     fn quiet_audio_is_ignored_before_whisper() {
-        let stats = AudioStats::from_pcm(&[0; 16_000]);
+        let pcm = vec![0; 16_000];
+        let stats = AudioStats::from_pcm(&pcm);
 
         assert!(stats.is_too_quiet());
     }

@@ -27,8 +27,15 @@ type NavigatorWithWakeLock = Navigator & {
   };
 };
 
+type ConnectionState = "disconnected" | "connecting" | "connected" | "error";
+
 const connectionStatus = document.querySelector<HTMLSpanElement>("#connectionStatus");
-const modeStatus = document.querySelector<HTMLSpanElement>("#modeStatus");
+const connectionPill = document.querySelector<HTMLSpanElement>("#connectionPill");
+const activityStatus = document.querySelector<HTMLSpanElement>("#activityStatus");
+const activityText = document.querySelector<HTMLSpanElement>("#activityText");
+const connectionPanel = document.querySelector<HTMLElement>("#connectionPanel");
+const settingsToggleButton = document.querySelector<HTMLButtonElement>("#settingsToggle");
+const toast = document.querySelector<HTMLDivElement>("#toast");
 const touchpad = document.querySelector<HTMLElement>("#touchpad");
 const segments = document.querySelector<HTMLElement>("#segments");
 const wsUrlInput = document.querySelector<HTMLInputElement>("#wsUrl");
@@ -38,9 +45,22 @@ const disconnectButton = document.querySelector<HTMLButtonElement>("#disconnect"
 const leftClickButton = document.querySelector<HTMLButtonElement>("#leftClick");
 const rightClickButton = document.querySelector<HTMLButtonElement>("#rightClick");
 const pttButton = document.querySelector<HTMLButtonElement>("#ptt");
-const modeToggleButton = document.querySelector<HTMLButtonElement>("#modeToggle");
+const pttLabel = document.querySelector<HTMLSpanElement>("#pttLabel");
+const pttSubLabel = document.querySelector<HTMLSpanElement>("#pttSubLabel");
+const pttMeterFill = document.querySelector<HTMLSpanElement>("#pttMeterFill");
+const pttDock = document.querySelector<HTMLElement>(".ptt-dock");
+const modeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".mode-switch [data-mode]"));
 const confirmSegmentsButton = document.querySelector<HTMLButtonElement>("#confirmSegments");
 const clearSegmentsButton = document.querySelector<HTMLButtonElement>("#clearSegments");
+
+// ビルド時に scripts/build.mjs が実際のIDへ置換する。
+const CLIENT_BUILD = "__BUILD_ID__";
+const PAIRING_TOKEN_KEY = "ywhisp.pairingToken";
+const WS_URL_KEY = "ywhisp.wsUrl";
+const MAX_PTT_MS = 30_000;
+const PTT_LOCK_MS = 650;
+const TAP_SLOP_PX = 10;
+const SCROLL_STEP_PX = 18;
 
 let mode: DictationMode = "draft";
 let socket: WebSocket | null = null;
@@ -52,22 +72,27 @@ let reconnectAttempts = 0;
 let attemptedResume = false;
 let authorized = false;
 let lastMessageAt = 0;
-let shouldReconnect = false;
-let lastPoint: { x: number; y: number; pointerId: number } | null = null;
+let shouldReconnect = localStorage.getItem(PAIRING_TOKEN_KEY) !== null;
 let audioContext: AudioContext | null = null;
 let audioNode: AudioWorkletNode | null = null;
 let microphoneStream: MediaStream | null = null;
 let microphoneSource: MediaStreamAudioSourceNode | null = null;
 let silentGain: GainNode | null = null;
 let pttActive = false;
+let pttTimeout: number | null = null;
+let pttPointerId: number | null = null;
+let pttHoldWanted = false;
+let pttLocked = false;
+let pttLockTimer: number | null = null;
 let wakeLock: WakeLockSentinelLike | null = null;
+let settingsOpen = !shouldReconnect;
+let toastTimer: number | null = null;
+let clearSegmentsConfirmTimer: number | null = null;
+let selectedSegmentId: string | null = null;
+let recognizing = false;
 
 if (connectionStatus) {
   connectionStatus.textContent = "未接続";
-}
-
-if (modeStatus) {
-  modeStatus.textContent = mode;
 }
 
 if (segments) {
@@ -75,13 +100,28 @@ if (segments) {
 }
 
 setAuthorized(false);
+setMode(mode);
+setActivity("idle");
+syncConnectionPanelVisibility();
 
 if (wsUrlInput) {
-  wsUrlInput.value = defaultWsUrl();
+  wsUrlInput.value = localStorage.getItem(WS_URL_KEY) ?? defaultWsUrl();
 }
+
+const buildInfo = document.querySelector<HTMLSpanElement>("#buildInfo");
+if (buildInfo) {
+  buildInfo.textContent = CLIENT_BUILD;
+}
+
+settingsToggleButton?.addEventListener("click", () => {
+  settingsOpen = !settingsOpen;
+  syncConnectionPanelVisibility();
+});
 
 connectButton?.addEventListener("click", () => {
   shouldReconnect = true;
+  settingsOpen = false;
+  syncConnectionPanelVisibility();
   connect();
 });
 
@@ -93,56 +133,67 @@ disconnectButton?.addEventListener("click", () => {
   setAuthorized(false);
   socket?.close();
   socket = null;
-  setConnectionStatus("切断");
+  setConnectionState("切断", "disconnected");
+  setActivity("idle");
+  showToast("切断しました");
 });
 
 leftClickButton?.addEventListener("click", () => sendButton("left_click", "click"));
 rightClickButton?.addEventListener("click", () => sendButton("right_click", "click"));
-modeToggleButton?.addEventListener("click", () => sendButton("mode_toggle", "click"));
-confirmSegmentsButton?.addEventListener("click", () => sendJson("segment.confirm", {}));
-clearSegmentsButton?.addEventListener("click", () => sendJson("segment.clear", { reason: "user" }));
-
-pttButton?.addEventListener("pointerdown", () => {
-  void beginPtt();
-});
-pttButton?.addEventListener("pointerup", () => {
-  endPtt();
-});
-pttButton?.addEventListener("pointercancel", () => {
-  endPtt();
-});
-
-if (touchpad) {
-  touchpad.addEventListener("pointerdown", (event) => {
-    touchpad.setPointerCapture(event.pointerId);
-    touchpad.dataset.active = "true";
-    lastPoint = { x: event.clientX, y: event.clientY, pointerId: event.pointerId };
+for (const button of modeButtons) {
+  button.addEventListener("click", () => {
+    const nextMode = button.dataset.mode;
+    if (isDictationMode(nextMode) && nextMode !== mode) {
+      sendJson("mode.set", { mode: nextMode });
+    }
   });
+}
+confirmSegmentsButton?.addEventListener("click", () => sendJson("segment.confirm", {}));
+clearSegmentsButton?.addEventListener("click", () => confirmClearSegments());
 
-  touchpad.addEventListener("pointermove", (event) => {
-    if (!lastPoint || lastPoint.pointerId !== event.pointerId) {
+pttButton?.addEventListener("pointerdown", (event) => {
+  event.preventDefault();
+  if (pttActive && pttLocked) {
+    pttLocked = false;
+    endPtt();
+    return;
+  }
+  if (pttActive || !authorized) {
+    return;
+  }
+  pttPointerId = event.pointerId;
+  pttHoldWanted = true;
+  pttButton.setPointerCapture(event.pointerId);
+  pttLockTimer = window.setTimeout(() => {
+    if (!pttHoldWanted || !pttActive) {
       return;
     }
+    pttLocked = true;
+    updatePttButton();
+    vibrate([18, 30, 18]);
+    showToast("PTTをロックしました");
+    debugLog("ptt.locked");
+  }, PTT_LOCK_MS);
+  void beginPtt();
+});
 
-    const dx = Math.round(event.clientX - lastPoint.x);
-    const dy = Math.round(event.clientY - lastPoint.y);
-    lastPoint = { x: event.clientX, y: event.clientY, pointerId: event.pointerId };
+pttButton?.addEventListener("pointerup", (event) => finishPttPointer(event.pointerId));
+pttButton?.addEventListener("pointercancel", (event) => {
+  debugLog("ptt.pointercancel", { active: pttActive, locked: pttLocked });
+  finishPttPointer(event.pointerId);
+});
 
-    if (dx !== 0 || dy !== 0) {
-      sendPointerDelta(dx, dy);
-    }
+// Android は長押し約500msで contextmenu を発火し pointercancel でタッチを
+// 中断するため、PTTロング押しや2本指スクロールが途中で切れる。抑止する。
+for (const element of [touchpad, pttButton]) {
+  element?.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    debugLog("contextmenu", { target: element === touchpad ? "touchpad" : "ptt" });
   });
+}
 
-  touchpad.addEventListener("pointerup", (event) => {
-    touchpad.releasePointerCapture(event.pointerId);
-    touchpad.dataset.active = "false";
-    lastPoint = null;
-  });
-
-  touchpad.addEventListener("pointercancel", () => {
-    touchpad.dataset.active = "false";
-    lastPoint = null;
-  });
+if (touchpad) {
+  attachTouchpadGestures(touchpad);
 
   touchpad.addEventListener("wheel", (event) => {
     event.preventDefault();
@@ -153,15 +204,38 @@ if (touchpad) {
   });
 }
 
+if (shouldReconnect) {
+  connect();
+}
+
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/service-worker.js").catch((error: unknown) => {
-      console.warn("service worker registration failed", error);
+    let refreshing = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (refreshing) {
+        return;
+      }
+      refreshing = true;
+      window.location.reload();
     });
+
+    navigator.serviceWorker
+      .register("/service-worker.js", { updateViaCache: "none" })
+      .then((registration) => registration.update())
+      .catch((error: unknown) => {
+        console.warn("service worker registration failed", error);
+      });
   });
 }
 
 document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    // バックグラウンド復帰でも新しいビルドを取りにいく(取得後は
+    // controllerchange 経由で自動リロードされる)。
+    if ("serviceWorker" in navigator) {
+      void navigator.serviceWorker.getRegistration().then((registration) => registration?.update());
+    }
+  }
   if (document.visibilityState === "visible" && shouldReconnect) {
     void requestWakeLock();
     if (!socket || socket.readyState === WebSocket.CLOSED) {
@@ -169,6 +243,131 @@ document.addEventListener("visibilitychange", () => {
     }
   }
 });
+
+function finishPttPointer(pointerId: number): void {
+  if (pttPointerId !== pointerId) {
+    return;
+  }
+  pttButton?.releasePointerCapture(pointerId);
+  pttPointerId = null;
+  pttHoldWanted = false;
+  clearPttLockTimer();
+  if (!pttLocked) {
+    endPtt();
+  } else {
+    updatePttButton();
+  }
+}
+
+function attachTouchpadGestures(element: HTMLElement): void {
+  type TouchPoint = {
+    x: number;
+    y: number;
+  };
+
+  const points = new Map<number, TouchPoint>();
+  let maxPointers = 0;
+  let totalMove = 0;
+  let scrollRemainderX = 0;
+  let scrollRemainderY = 0;
+
+  element.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    element.setPointerCapture(event.pointerId);
+    points.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    maxPointers = Math.max(maxPointers, points.size);
+    element.dataset.active = "true";
+  });
+
+  element.addEventListener("pointermove", (event) => {
+    const point = points.get(event.pointerId);
+    if (!point) {
+      return;
+    }
+
+    event.preventDefault();
+    const previousCentroid = centroid(points);
+    const dx = event.clientX - point.x;
+    const dy = event.clientY - point.y;
+    point.x = event.clientX;
+    point.y = event.clientY;
+
+    if (points.size === 1 && maxPointers === 1) {
+      totalMove += Math.hypot(dx, dy);
+      // タップ判定の範囲内はカーソルを動かさない。タップ時の指のブレで
+      // カーソルが動くと、デスクトップ側のダブルクリック判定(距離)が壊れる。
+      if (totalMove <= TAP_SLOP_PX) {
+        return;
+      }
+      const pointerDx = Math.round(dx);
+      const pointerDy = Math.round(dy);
+      if (pointerDx !== 0 || pointerDy !== 0) {
+        sendPointerDelta(pointerDx, pointerDy);
+      }
+      return;
+    }
+
+    if (points.size >= 2) {
+      const currentCentroid = centroid(points);
+      const scrollDx = currentCentroid.x - previousCentroid.x;
+      const scrollDy = currentCentroid.y - previousCentroid.y;
+      totalMove += Math.hypot(scrollDx, scrollDy);
+      scrollRemainderX += scrollDx;
+      scrollRemainderY += scrollDy;
+      const scrollStepsX = Math.trunc(scrollRemainderX / SCROLL_STEP_PX);
+      const scrollStepsY = Math.trunc(scrollRemainderY / SCROLL_STEP_PX);
+      if (scrollStepsX !== 0 || scrollStepsY !== 0) {
+        sendJson("pointer.scroll", {
+          dx: scrollStepsX,
+          dy: -scrollStepsY,
+        });
+        scrollRemainderX -= scrollStepsX * SCROLL_STEP_PX;
+        scrollRemainderY -= scrollStepsY * SCROLL_STEP_PX;
+      }
+    }
+  });
+
+  element.addEventListener("pointerup", (event) => {
+    event.preventDefault();
+    element.releasePointerCapture(event.pointerId);
+    points.delete(event.pointerId);
+    if (points.size > 0) {
+      return;
+    }
+    element.dataset.active = "false";
+    debugLog("touchpad.gesture-end", { maxPointers, totalMove: Math.round(totalMove) });
+    if (totalMove <= TAP_SLOP_PX) {
+      sendButton(maxPointers >= 2 ? "right_click" : "left_click", "click");
+    }
+    maxPointers = 0;
+    totalMove = 0;
+    scrollRemainderX = 0;
+    scrollRemainderY = 0;
+  });
+
+  element.addEventListener("pointercancel", (event) => {
+    points.delete(event.pointerId);
+    debugLog("touchpad.pointercancel", { remaining: points.size, maxPointers });
+    if (points.size === 0) {
+      element.dataset.active = "false";
+      maxPointers = 0;
+      totalMove = 0;
+      scrollRemainderX = 0;
+      scrollRemainderY = 0;
+    }
+  });
+}
+
+function centroid(points: Map<number, { x: number; y: number }>): { x: number; y: number } {
+  let x = 0;
+  let y = 0;
+  for (const point of points.values()) {
+    x += point.x;
+    y += point.y;
+  }
+  const count = Math.max(1, points.size);
+  return { x: x / count, y: y / count };
+}
 
 function emptySegmentHint(): HTMLElement {
   const element = document.createElement("p");
@@ -181,7 +380,10 @@ function connect(): void {
   clearReconnectTimer();
 
   if (!wsUrlInput?.value) {
-    setConnectionStatus("URL未設定");
+    settingsOpen = true;
+    syncConnectionPanelVisibility();
+    setConnectionState("URL未設定", "error");
+    showToast("WebSocket URLを入力してください");
     return;
   }
 
@@ -191,15 +393,16 @@ function connect(): void {
   socket.binaryType = "arraybuffer";
   attemptedResume = false;
   lastMessageAt = Date.now();
-  setConnectionStatus("接続中");
+  setConnectionState("接続中", "connecting");
 
   socket.addEventListener("open", () => {
     reconnectAttempts = 0;
     startHeartbeat();
     void requestWakeLock();
-    setConnectionStatus("認証中");
+    setConnectionState("認証中", "connecting");
     sendJson("client.hello", {
       clientName: "ywhisp PWA",
+      clientVersion: CLIENT_BUILD,
       protocolVersion: 1,
       capabilities: {
         audioPcm16: true,
@@ -208,7 +411,7 @@ function connect(): void {
       },
     });
 
-    const resumeToken = localStorage.getItem("ywhisp.pairingToken");
+    const resumeToken = localStorage.getItem(PAIRING_TOKEN_KEY);
     if (resumeToken) {
       attemptedResume = true;
       sendJson("auth.resume", { pairingToken: resumeToken });
@@ -235,7 +438,7 @@ function connect(): void {
     socket = null;
     setAuthorized(false);
     clearHeartbeat();
-    setConnectionStatus("切断");
+    setConnectionState("切断", shouldReconnect ? "connecting" : "disconnected");
     if (shouldReconnect) {
       const delay = reconnectDelay();
       reconnectTimer = window.setTimeout(connect, delay);
@@ -243,27 +446,35 @@ function connect(): void {
   });
 
   socket.addEventListener("error", () => {
-    setConnectionStatus("接続エラー");
+    setConnectionState("接続エラー", "error");
+    showToast("接続できませんでした");
   });
 }
 
 function handleMessage(envelope: Envelope): void {
   switch (envelope.type) {
     case "auth.challenge":
-      setConnectionStatus("コード待ち");
+      settingsOpen = true;
+      syncConnectionPanelVisibility();
+      setConnectionState("コード待ち", "connecting");
+      showToast("ペアリングコードを入力してください");
       break;
     case "auth.paired": {
       const token = envelope.payload.pairingToken;
       if (typeof token === "string") {
-        localStorage.setItem("ywhisp.pairingToken", token);
+        localStorage.setItem(PAIRING_TOKEN_KEY, token);
       }
+      saveCurrentWsUrl();
+      settingsOpen = false;
+      syncConnectionPanelVisibility();
       setAuthorized(true);
-      setConnectionStatus("接続済み");
+      setConnectionState("接続済み", "connected");
+      showToast("接続しました");
       sendJson("state.subscribe", {});
       break;
     }
     case "state.snapshot": {
-      setConnectionStatus("接続済み");
+      setConnectionState("接続済み", "connected");
       const snapshotMode = envelope.payload.mode;
       if (isDictationMode(snapshotMode)) {
         setMode(snapshotMode);
@@ -281,11 +492,11 @@ function handleMessage(envelope: Envelope): void {
       }
       const input = envelope.payload.input;
       if (isInputState(input)) {
-        if (input.recognizing) {
-          setConnectionStatus("認識中");
-        } else if (socket?.readyState === WebSocket.OPEN) {
-          setConnectionStatus("接続済み");
-        }
+        syncPttActive(input.pttActive);
+        setRecognizing(input.recognizing);
+      }
+      if (socket?.readyState === WebSocket.OPEN) {
+        setConnectionState("接続済み", "connected");
       }
       const patchSegments = envelope.payload.segments;
       if (Array.isArray(patchSegments)) {
@@ -307,29 +518,32 @@ function handleMessage(envelope: Envelope): void {
       const matched = envelope.payload.matched;
       const action = envelope.payload.action;
       if (matched === true && typeof action === "string") {
-        setConnectionStatus(`コマンド:${action}`);
+        showToast(`コマンド: ${action}`);
       } else {
-        setConnectionStatus("コマンド未一致");
+        showToast("コマンド未一致");
       }
       break;
     }
     case "error.protocol": {
       const code = envelope.payload.code;
       if (code === "unauthorized" && attemptedResume) {
-        localStorage.removeItem("ywhisp.pairingToken");
+        localStorage.removeItem(PAIRING_TOKEN_KEY);
         attemptedResume = false;
         setAuthorized(false);
+        settingsOpen = true;
+        syncConnectionPanelVisibility();
         const pairingCode = pairingCodeInput?.value.trim();
         if (pairingCode) {
           sendJson("auth.pair_confirm", { pairingCode });
         } else {
           sendJson("auth.pair_request", { clientName: "ywhisp PWA" });
         }
-        setConnectionStatus("再ペアリング");
+        setConnectionState("再ペアリング", "connecting");
+        showToast("保存済みの接続情報が無効です");
         break;
       }
       const message = envelope.payload.message;
-      setConnectionStatus(typeof message === "string" ? message : "protocol error");
+      showToast(typeof message === "string" ? message : "protocol error");
       break;
     }
   }
@@ -340,6 +554,12 @@ function sendButton(button: string, action: "press" | "release" | "click"): void
     return;
   }
   sendJson("button.event", { button, action });
+}
+
+// スマホ実機のジェスチャー挙動をデーモンのログで追えるようにする。
+function debugLog(event: string, detail: Record<string, unknown> = {}): void {
+  console.debug("ywhisp", event, detail);
+  sendJson("client.log", { event, ...detail });
 }
 
 function sendJson(type: string, payload: Record<string, unknown>): void {
@@ -355,6 +575,27 @@ function sendJson(type: string, payload: Record<string, unknown>): void {
   };
   seq += 1;
   socket.send(JSON.stringify(envelope));
+}
+
+function confirmClearSegments(): void {
+  if (!clearSegmentsButton) {
+    return;
+  }
+  if (clearSegmentsConfirmTimer !== null) {
+    window.clearTimeout(clearSegmentsConfirmTimer);
+    clearSegmentsConfirmTimer = null;
+    clearSegmentsButton.textContent = "クリア";
+    sendJson("segment.clear", { reason: "user" });
+    showToast("セグメントをクリアしました");
+    return;
+  }
+
+  clearSegmentsButton.textContent = "もう一度";
+  showToast("もう一度タップするとクリアします");
+  clearSegmentsConfirmTimer = window.setTimeout(() => {
+    clearSegmentsConfirmTimer = null;
+    clearSegmentsButton.textContent = "クリア";
+  }, 2200);
 }
 
 function sendPointerDelta(dx: number, dy: number): void {
@@ -381,6 +622,7 @@ function sendAudioPcm(payload: ArrayBuffer): void {
     return;
   }
 
+  updateAudioLevel(payload);
   const buffer = new ArrayBuffer(24 + payload.byteLength);
   const view = new DataView(buffer);
   view.setUint8(0, 0x76);
@@ -398,6 +640,27 @@ function sendAudioPcm(payload: ArrayBuffer): void {
   socket.send(buffer);
 }
 
+function updateAudioLevel(payload: ArrayBuffer): void {
+  const samples = new Int16Array(payload);
+  if (samples.length === 0) {
+    setAudioLevel(0);
+    return;
+  }
+  let sum = 0;
+  for (const sample of samples) {
+    const normalized = sample / 32768;
+    sum += normalized * normalized;
+  }
+  const rms = Math.sqrt(sum / samples.length);
+  setAudioLevel(Math.min(1, rms * 8));
+}
+
+function setAudioLevel(level: number): void {
+  if (pttMeterFill) {
+    pttMeterFill.style.transform = `scaleX(${Math.max(0, Math.min(1, level)).toFixed(3)})`;
+  }
+}
+
 async function beginPtt(): Promise<void> {
   if (pttActive || !authorized) {
     return;
@@ -405,12 +668,21 @@ async function beginPtt(): Promise<void> {
 
   try {
     await ensureAudioCapture();
+    if (!pttHoldWanted && !pttLocked) {
+      return;
+    }
     pttActive = true;
+    updatePttButton();
+    setRecognizing(false);
+    vibrate(14);
     sendButton("ptt", "press");
     audioNode?.port.postMessage({ type: "set-active", active: true });
+    startPttTimeout();
   } catch (error) {
     pttActive = false;
-    setConnectionStatus("マイク開始失敗");
+    clearPttTimeout();
+    updatePttButton();
+    showToast("マイク開始失敗。HTTPSで開いているか、マイク許可を確認してください。");
     console.warn("audio capture failed", error);
   }
 }
@@ -422,13 +694,95 @@ function endPtt(): void {
 
   pttActive = false;
   audioNode?.port.postMessage({ type: "set-active", active: false });
+  clearPttTimeout();
+  clearPttLockTimer();
+  pttHoldWanted = false;
+  pttLocked = false;
+  setAudioLevel(0);
+  updatePttButton();
+  setRecognizing(true);
+  vibrate(10);
   sendButton("ptt", "release");
 }
 
 function setAuthorized(value: boolean): void {
   authorized = value;
+  if (!value && pttActive) {
+    pttActive = false;
+    audioNode?.port.postMessage({ type: "set-active", active: false });
+  }
+  if (!value) {
+    clearPttTimeout();
+    clearPttLockTimer();
+    pttHoldWanted = false;
+    pttLocked = false;
+    setRecognizing(false);
+    setAudioLevel(0);
+  }
+  updatePttButton();
+}
+
+function syncPttActive(nextActive: boolean): void {
+  if (pttActive === nextActive) {
+    return;
+  }
+  pttActive = nextActive;
+  if (!nextActive) {
+    audioNode?.port.postMessage({ type: "set-active", active: false });
+    clearPttTimeout();
+    clearPttLockTimer();
+    pttHoldWanted = false;
+    pttLocked = false;
+    setAudioLevel(0);
+  }
+  updatePttButton();
+}
+
+function startPttTimeout(): void {
+  clearPttTimeout();
+  pttTimeout = window.setTimeout(() => {
+    if (pttActive) {
+      endPtt();
+    }
+  }, MAX_PTT_MS);
+}
+
+function clearPttTimeout(): void {
+  if (pttTimeout !== null) {
+    window.clearTimeout(pttTimeout);
+    pttTimeout = null;
+  }
+}
+
+function clearPttLockTimer(): void {
+  if (pttLockTimer !== null) {
+    window.clearTimeout(pttLockTimer);
+    pttLockTimer = null;
+  }
+}
+
+function updatePttButton(): void {
   if (pttButton) {
-    pttButton.disabled = !value;
+    pttButton.disabled = !authorized;
+    pttButton.dataset.active = pttActive ? "true" : "false";
+    pttButton.dataset.locked = pttLocked ? "true" : "false";
+  }
+  if (pttDock) {
+    pttDock.dataset.active = pttActive ? "true" : "false";
+  }
+  if (pttLabel) {
+    pttLabel.textContent = pttActive ? (pttLocked ? "録音中" : "離すと認識") : "押して話す";
+  }
+  if (pttSubLabel) {
+    if (!authorized) {
+      pttSubLabel.textContent = "接続してください";
+    } else if (pttLocked) {
+      pttSubLabel.textContent = "タップで停止";
+    } else if (pttActive) {
+      pttSubLabel.textContent = "長押しでロック";
+    } else {
+      pttSubLabel.textContent = "長押しでロック";
+    }
   }
 }
 
@@ -464,9 +818,73 @@ async function ensureAudioCapture(): Promise<void> {
   silentGain.connect(audioContext.destination);
 }
 
-function setConnectionStatus(value: string): void {
+function setConnectionState(label: string, state: ConnectionState): void {
   if (connectionStatus) {
-    connectionStatus.textContent = value;
+    connectionStatus.textContent = label;
+  }
+  if (connectionPill) {
+    connectionPill.dataset.state = state;
+  }
+}
+
+function setActivity(activity: "idle" | "recording" | "recognizing"): void {
+  if (activityStatus) {
+    activityStatus.dataset.activity = activity;
+  }
+  if (activityText) {
+    activityText.textContent =
+      activity === "recording" ? "録音中" : activity === "recognizing" ? "認識中" : "待機中";
+  }
+}
+
+function setRecognizing(value: boolean): void {
+  const wasRecognizing = recognizing;
+  recognizing = value;
+  if (pttActive) {
+    setActivity("recording");
+    return;
+  }
+  setActivity(value ? "recognizing" : "idle");
+  if (wasRecognizing && !value) {
+    vibrate(8);
+  }
+}
+
+function showToast(message: string): void {
+  if (!toast) {
+    return;
+  }
+  toast.textContent = message;
+  toast.hidden = false;
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+  }
+  toastTimer = window.setTimeout(() => {
+    toast.hidden = true;
+    toastTimer = null;
+  }, 3200);
+}
+
+function vibrate(pattern: VibratePattern): void {
+  if ("vibrate" in navigator) {
+    navigator.vibrate(pattern);
+  }
+}
+
+function syncConnectionPanelVisibility(): void {
+  const hasToken = localStorage.getItem(PAIRING_TOKEN_KEY) !== null;
+  if (connectionPanel) {
+    connectionPanel.hidden = hasToken && !settingsOpen;
+  }
+  if (settingsToggleButton) {
+    settingsToggleButton.setAttribute("aria-expanded", connectionPanel?.hidden ? "false" : "true");
+  }
+}
+
+function saveCurrentWsUrl(): void {
+  const wsUrl = wsUrlInput?.value.trim();
+  if (wsUrl) {
+    localStorage.setItem(WS_URL_KEY, wsUrl);
   }
 }
 
@@ -547,18 +965,34 @@ function appendSegment(segment: Segment): void {
     return;
   }
 
-  const item = document.createElement("button");
-  item.type = "button";
+  const item = document.createElement("div");
   item.className = "segment";
   item.dataset.segmentId = segment.id;
   if (segment.state) {
     item.dataset.state = segment.state;
   }
-  item.disabled = segment.deletable === false;
-  item.textContent = segment.text;
-  item.addEventListener("click", () => {
+  item.dataset.selected = selectedSegmentId === segment.id ? "true" : "false";
+
+  const textButton = document.createElement("button");
+  textButton.type = "button";
+  textButton.className = "segment-text";
+  textButton.textContent = segment.text;
+  textButton.addEventListener("click", () => {
+    selectedSegmentId = selectedSegmentId === segment.id ? null : segment.id;
+    markSelectedSegment();
+  });
+
+  const deleteButton = document.createElement("button");
+  deleteButton.type = "button";
+  deleteButton.className = "segment-delete";
+  deleteButton.textContent = "削除";
+  deleteButton.disabled = segment.deletable === false;
+  deleteButton.addEventListener("click", () => {
+    selectedSegmentId = null;
     sendJson("segment.delete", { segmentId: segment.id });
   });
+
+  item.append(textButton, deleteButton);
   const empty = segments.querySelector(".empty-segments");
   empty?.remove();
   segments.append(item);
@@ -568,6 +1002,9 @@ function renderSegments(nextSegments: Segment[]): void {
   if (!segments) {
     return;
   }
+  if (selectedSegmentId && !nextSegments.some((segment) => segment.id === selectedSegmentId)) {
+    selectedSegmentId = null;
+  }
   if (nextSegments.length === 0) {
     segments.replaceChildren(emptySegmentHint());
     return;
@@ -575,6 +1012,15 @@ function renderSegments(nextSegments: Segment[]): void {
   segments.replaceChildren();
   for (const segment of nextSegments) {
     appendSegment(segment);
+  }
+}
+
+function markSelectedSegment(): void {
+  if (!segments) {
+    return;
+  }
+  for (const item of Array.from(segments.querySelectorAll<HTMLElement>(".segment"))) {
+    item.dataset.selected = item.dataset.segmentId === selectedSegmentId ? "true" : "false";
   }
 }
 
@@ -610,13 +1056,14 @@ function isDictationMode(value: unknown): value is DictationMode {
 
 function setMode(nextMode: DictationMode): void {
   mode = nextMode;
-  if (modeStatus) {
-    modeStatus.textContent = mode;
+  selectedSegmentId = null;
+  markSelectedSegment();
+  for (const button of modeButtons) {
+    const selected = button.dataset.mode === mode;
+    button.setAttribute("aria-pressed", selected ? "true" : "false");
   }
   if (confirmSegmentsButton) {
     confirmSegmentsButton.disabled = mode !== "draft";
-  }
-  if (modeToggleButton) {
-    modeToggleButton.textContent = mode === "command" ? "文章" : "モード";
+    confirmSegmentsButton.title = mode === "draft" ? "" : "下書きモードでのみ確定できます";
   }
 }

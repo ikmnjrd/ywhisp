@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git -C /home/ike/workspace/ywhisp diff --stat)"
+    ]
+  }
+}

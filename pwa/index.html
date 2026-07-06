@@ -11,10 +11,17 @@
   <body>
     <main class="app-shell">
       <section class="status-bar" aria-live="polite">
-        <span id="connectionStatus">未接続</span>
-        <span id="modeStatus">draft</span>
+        <span class="connection-pill" id="connectionPill" data-state="disconnected">
+          <span class="connection-dot" aria-hidden="true"></span>
+          <span id="connectionStatus">未接続</span>
+        </span>
+        <span class="activity-status" id="activityStatus" data-activity="idle">
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="activityText">待機中</span>
+        </span>
+        <button class="icon-button" id="settingsToggle" type="button" aria-label="接続設定を開く">⚙</button>
       </section>
-      <section class="connection-panel" aria-label="connection">
+      <section class="connection-panel" id="connectionPanel" aria-label="接続設定">
         <label>
           WebSocket
           <input id="wsUrl" type="url" autocomplete="url" />
@@ -27,19 +34,31 @@
           <button id="connect" type="button">接続</button>
           <button id="disconnect" type="button">切断</button>
         </div>
+        <p class="build-info">PWA build: <span id="buildInfo">-</span></p>
       </section>
       <section class="touchpad" id="touchpad" aria-label="touchpad">
-        <span>Touchpad</span>
+        <span>タッチパッド</span>
+      </section>
+      <section class="mode-switch" aria-label="入力モード">
+        <button type="button" data-mode="draft">下書き</button>
+        <button type="button" data-mode="immediate">即時</button>
+        <button type="button" data-mode="command">コマンド</button>
       </section>
       <section class="controls" aria-label="controls">
-        <button id="leftClick" type="button">Left</button>
-        <button id="ptt" type="button">PTT</button>
-        <button id="rightClick" type="button">Right</button>
-        <button id="modeToggle" type="button">モード</button>
+        <button id="leftClick" type="button">左クリック</button>
+        <button id="rightClick" type="button">右クリック</button>
         <button id="confirmSegments" type="button">確定</button>
         <button id="clearSegments" type="button">クリア</button>
       </section>
       <section class="segments" id="segments" aria-label="segments"></section>
+      <section class="ptt-dock" aria-label="プッシュトゥトーク">
+        <div class="ptt-meter" aria-hidden="true"><span id="pttMeterFill"></span></div>
+        <button id="ptt" class="ptt-button" type="button">
+          <span id="pttLabel">押して話す</span>
+          <span id="pttSubLabel">長押しでロック</span>
+        </button>
+      </section>
+      <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
     </main>
     <script type="module" src="/main.js"></script>
   </body>

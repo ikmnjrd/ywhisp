@@ -1,4 +1,4 @@
-const CACHE_NAME = "ywhisp-m0";
+const CACHE_NAME = "ywhisp-__BUILD_ID__";
 const ASSETS = [
   "/",
   "/index.html",
@@ -15,10 +15,16 @@ worker.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS)),
   );
+  worker.skipWaiting();
 });
 
 worker.addEventListener("activate", (event) => {
-  event.waitUntil(worker.clients.claim());
+  event.waitUntil(
+    caches
+      .keys()
+      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))))
+      .then(() => worker.clients.claim()),
+  );
 });
 
 worker.addEventListener("fetch", (event) => {
@@ -27,6 +33,12 @@ worker.addEventListener("fetch", (event) => {
   }
 
   event.respondWith(
-    caches.match(event.request).then((cached) => cached ?? fetch(event.request)),
+    fetch(event.request)
+      .then((response) => {
+        const copy = response.clone();
+        caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+        return response;
+      })
+      .catch(() => caches.match(event.request).then((cached) => cached ?? Response.error())),
   );
 });

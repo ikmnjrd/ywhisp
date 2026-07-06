@@ -193,13 +193,43 @@ systemctl --user restart ywhispd.service
 journalctl --user -u ywhispd.service -f
 ```
 
-ログに listen address と pairing code が出れば、PC 側は起動している。
+ログに listen address と `pairing code ready` が出れば、PC 側は起動している。
 
 GNOME Shell 拡張の D-Bus interface を確認する場合は次を実行する。
 
 ```sh
 busctl --user introspect dev.ywhisp.Shell /dev/ywhisp/Shell
 ```
+
+## ペアリングコードを確認する
+
+自動生成された pairing code は、daemon 起動時のログにだけ出る。
+NixOS module の user service として起動している場合は、`journalctl` で確認する。
+
+```sh
+journalctl --user -u ywhispd.service -b --no-pager | grep 'pairing code ready'
+```
+
+起動直後に追いかける場合は次を使う。
+
+```sh
+journalctl --user -u ywhispd.service -f
+```
+
+ログには次のような行が出る。
+
+```text
+pairing code ready pairing_code=123456
+```
+
+`nix develop ... cargo run` で手動起動している場合は、起動した端末のログに同じ行が出る。
+daemon を再起動すると、新しい pairing code が生成される。
+固定したい場合は、開発用の起動例と同じように `--pairing-code 123456` を指定する。
+
+pairing 済みクライアントの再接続に使う resume token は `~/.local/state/ywhisp/resume-token` に保存される。
+このため daemon を再起動しても、pairing 済みのスマホは pairing code の再入力なしで接続できる。
+接続を無効化したい場合は、このファイルを削除して daemon を再起動する。
+保存先は `--state-dir` または環境変数 `YWHISPD_STATE_DIR` で変更できる。
 
 ## スマホを接続する
 
@@ -282,6 +312,18 @@ pairing code の失敗は daemon process ごとに 10 回までである。
 daemon は短すぎる音声と無音に近い音声を認識対象から外し、既定で `whisperLanguage = "ja";` を使う。
 英語など別の言語を使う場合は、`whisperLanguage` を対象言語コードか `auto` に変更する。
 
+PWA のソースを変更してもスマホ側の画面が新しくならない場合は、PWA を再ビルドし、daemon が参照している `staticDir` または `--static-dir` に新しい `pwa/dist` が使われているか確認する。
+
+```sh
+nix develop .#pwa -c npm --prefix pwa run build
+```
+
+NixOS module で起動している場合、PWA は `ywhispd` package に同梱され、service は Nix store 内の PWA を参照する。
+そのため、PWA の変更を反映するには `nixos-rebuild switch` で新しい package を入れ直す。
+
+service worker はビルドごとに cache version を変え、更新検知後に自動で再読み込みする。
+古い service worker からこの仕組みに切り替える最初の一回だけは、Android Chrome で ywhisp を開き直すか、Chrome のアプリ情報から ywhisp のストレージを削除してから開き直す。
+
 テキスト挿入やショートカットが効かない場合は、ユーザーが `input` group に入っているかを確認する。
 NixOS module で `users = [ "<login-user>" ];` を設定したあと、再ログインする必要がある。
 
@@ -313,3 +355,13 @@ nix develop .#pwa -c npm --prefix pwa run build
 nix build .#ywhispd
 nix flake check
 ```
+
+user service の `ExecStart` を手元の `result/` シンボリックリンクに向けている場合、コードや PWA の変更は `nix build` するまで配信されない。
+変更を反映するには、次を実行する。
+
+```sh
+nix build .#ywhispd
+systemctl --user restart ywhispd.service
+```
+
+配信中の PWA が最新かは、`https://<ホスト>:9443/service-worker.js` の `CACHE_NAME` が `result/share/ywhisp/pwa/service-worker.js` と一致するかで確認できる。

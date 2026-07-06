@@ -19,6 +19,7 @@ pub struct ServeConfig {
     pub cert_path: Option<PathBuf>,
     pub key_path: Option<PathBuf>,
     pub static_dir: PathBuf,
+    pub state_dir: PathBuf,
     pub dev_http: bool,
     pub mock_fifo: Option<PathBuf>,
     pub pairing_code: Option<String>,
@@ -54,6 +55,7 @@ struct ServeArgs {
     cert_path: Option<PathBuf>,
     key_path: Option<PathBuf>,
     static_dir: PathBuf,
+    state_dir: PathBuf,
     dev_http: bool,
     mock_fifo: Option<PathBuf>,
     pairing_code: Option<String>,
@@ -77,6 +79,8 @@ impl ServeArgs {
             key_path: None,
             static_dir: std::env::var_os("YWHISPD_STATIC_DIR")
                 .map_or_else(|| PathBuf::from("pwa/dist"), PathBuf::from),
+            state_dir: std::env::var_os("YWHISPD_STATE_DIR")
+                .map_or_else(default_state_dir, PathBuf::from),
             dev_http: false,
             mock_fifo: None,
             pairing_code: None,
@@ -102,6 +106,7 @@ impl ServeArgs {
             cert_path: self.cert_path,
             key_path: self.key_path,
             static_dir: self.static_dir,
+            state_dir: self.state_dir,
             dev_http: self.dev_http,
             mock_fifo: self.mock_fifo,
             pairing_code: self.pairing_code,
@@ -181,6 +186,9 @@ fn parse_serve(args: &[String]) -> anyhow::Result<ServeConfig> {
             }
             "--static-dir" => {
                 parsed.static_dir = PathBuf::from(take_value(args, &mut index, "--static-dir")?);
+            }
+            "--state-dir" => {
+                parsed.state_dir = PathBuf::from(take_value(args, &mut index, "--state-dir")?);
             }
             "--dev-http" => {
                 parsed.dev_http = true;
@@ -284,9 +292,19 @@ fn path_value(args: &[String], index: &mut usize, name: &str) -> anyhow::Result<
     take_value(args, index, name).map(PathBuf::from)
 }
 
+fn default_state_dir() -> PathBuf {
+    if let Some(base) = std::env::var_os("XDG_STATE_HOME") {
+        return PathBuf::from(base).join("ywhisp");
+    }
+    std::env::var_os("HOME").map_or_else(
+        || PathBuf::from(".ywhisp-state"),
+        |home| PathBuf::from(home).join(".local/state/ywhisp"),
+    )
+}
+
 fn help_text() -> &'static str {
     "usage:
-  ywhispd --cert cert.pem --key key.pem [--listen-address 0.0.0.0] [--listen-port 9443] [--static-dir pwa/dist] [--mock-fifo /tmp/ywhispd.fifo] [--pairing-code 123456] [--whisper-model model.bin] [--whisper-language ja] [--config ~/.config/ywhisp/config.toml] [--dry-run-text] [--dry-run-commands]
+  ywhispd --cert cert.pem --key key.pem [--listen-address 0.0.0.0] [--listen-port 9443] [--static-dir pwa/dist] [--state-dir ~/.local/state/ywhisp] [--mock-fifo /tmp/ywhispd.fifo] [--pairing-code 123456] [--whisper-model model.bin] [--whisper-language ja] [--config ~/.config/ywhisp/config.toml] [--dry-run-text] [--dry-run-commands]
   ywhispd --dev-http [--listen-address 127.0.0.1] [--listen-port 9443]
   ywhispd mock move <dx> <dy>
   ywhispd mock scroll <dx> <dy>
