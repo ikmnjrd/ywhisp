@@ -2,6 +2,6 @@
   "uuid": "shell@ywhisp.local",
   "name": "ywhisp Shell Bridge",
   "description": "D-Bus bridge for ywhispd window commands on GNOME Wayland.",
-  "shell-version": ["46", "47", "48", "49"],
-  "version": 1
+  "shell-version": ["46", "47", "48", "49", "50"],
+  "version": 2
 }

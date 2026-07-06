@@ -94,7 +94,20 @@ impl PointerController {
         }
     }
 
-    pub fn paste_shortcut(&mut self) -> io::Result<()> {
+    /// 貼り付けショートカットを送る。ターミナル系アプリは Ctrl+V ではなく
+    /// Ctrl+Shift+V が貼り付けなので、フォーカス先に応じて切り替える。
+    pub fn paste_shortcut(&mut self, terminal: bool) -> io::Result<()> {
+        if terminal {
+            let events = [
+                key_event(KeyCode::KEY_LEFTCTRL, true),
+                key_event(KeyCode::KEY_LEFTSHIFT, true),
+                key_event(KeyCode::KEY_V, true),
+                key_event(KeyCode::KEY_V, false),
+                key_event(KeyCode::KEY_LEFTSHIFT, false),
+                key_event(KeyCode::KEY_LEFTCTRL, false),
+            ];
+            return self.emit_key_sequence("paste-terminal", &events);
+        }
         let events = [
             key_event(KeyCode::KEY_LEFTCTRL, true),
             key_event(KeyCode::KEY_V, true),
